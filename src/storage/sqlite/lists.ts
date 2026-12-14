@@ -98,6 +98,16 @@ export function createListsStorage(db: Database, keys: KeysStorage) {
       });
     },
 
+    replace(key: Buffer, values: Buffer[], expiresAt: number | null, updatedAt: number): void {
+      runInTransaction(db, () => {
+        keys.delete(key);
+        if (!values.length) return;
+        keys.set(key, KEY_TYPES.LIST, { existingMeta: null, expiresAt, updatedAt });
+        for (let i = 0; i < values.length; i++) insertItemStmt.run(key, i, values[i]);
+        insertMetaStmt.run(key, 0, values.length - 1);
+      });
+    },
+
     rpush(key: Buffer, values: Buffer[], options: { updatedAt?: number } = {}): number {
       if (!values || values.length === 0) return 0;
       return runInTransaction(db, () => {

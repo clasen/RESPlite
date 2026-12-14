@@ -46,24 +46,16 @@ export function handleKeys(engine: Engine, args: Buffer[]): CommandReply {
   }
   const pattern = args[0].toString('utf8');
   const matcher = globToRegExp(pattern);
-  const seen = new Set();
   const matches = [];
 
-  let cursor = '0';
+  let cursor = 0;
   do {
     const scanned = engine.scan(cursor, { count: 256 });
-    const keys = scanned.keys ?? [];
-    for (const key of keys) {
-      if (!Buffer.isBuffer(key)) continue;
-      const hex = key.toString('hex');
-      if (seen.has(hex)) continue;
-      seen.add(hex);
-      if (engine.type(key) === 'none') continue;
-      const keyText = key.toString('utf8');
-      if (matcher.test(keyText)) matches.push(key);
+    for (const key of scanned.keys) {
+      if (pattern === '*' || matcher.test(key.toString('utf8'))) matches.push(key);
     }
-    cursor = String(scanned.cursor);
-  } while (cursor !== '0');
+    cursor = scanned.cursor;
+  } while (cursor !== 0);
 
   return matches;
 }

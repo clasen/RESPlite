@@ -5,13 +5,11 @@
 import type { CommandReply, Engine } from '../types.ts';
 
 export function handleDecrby(engine: Engine, args: Buffer[]): CommandReply {
-  if (!args || args.length < 2) {
+  if (!args || args.length !== 2) {
     return { error: 'ERR wrong number of arguments for \'DECRBY\' command' };
   }
-  const delta = parseInt(args[1].toString(), 10);
-  if (Number.isNaN(delta)) return { error: 'ERR value is not an integer or out of range' };
   try {
-    const n = engine.decrby(args[0], delta);
+    const n = engine.decrby(args[0], args[1]);
     return n;
   } catch (e) {
     const msg = e instanceof Error && e.message ? e.message : String(e);

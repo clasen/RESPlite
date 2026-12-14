@@ -56,3 +56,18 @@ describe('RESP parser', () => {
     assert.equal(commands[0][0].toString('utf8'), 'foo');
   });
 });
+
+it('keeps fragmented binary arguments intact across bulk and pipeline boundaries', () => {
+  const frame = [Buffer.from('MSET'), Buffer.from('a'), Buffer.alloc(8192, 255), Buffer.from('b'), Buffer.from('\r\n')];
+  const wire = Buffer.concat([encode(frame), encode([Buffer.from('PING')])]);
+  for (const size of [1, 37, 4096, wire.length]) {
+    const reader = new RESPReader();
+    const commands = [];
+    for (let i = 0; i < wire.length; i += size) {
+      reader.feed(wire.subarray(i, i + size));
+      commands.push(...reader.parseCommands());
+    }
+    assert.deepEqual(commands, [frame, [Buffer.from('PING')]]);
+    assert.equal(reader.parseOne().done, false);
+  }
+});

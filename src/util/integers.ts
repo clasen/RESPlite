@@ -1,3 +1,6 @@
+const MIN_INTEGER = -9223372036854775808n;
+const MAX_INTEGER = 9223372036854775807n;
+
 /** Parse a Redis signed 64-bit integer for indexing and range limits. */
 export function parseInteger(raw: Buffer | string | number | bigint): number {
   return Number(parseInteger64(raw));
@@ -10,10 +13,18 @@ export function parseInteger64(raw: Buffer | string | number | bigint): bigint {
     throw new Error('ERR value is not an integer or out of range');
   }
   const value = BigInt(text);
-  if (value < -9223372036854775808n || value > 9223372036854775807n) {
+  if (value < MIN_INTEGER || value > MAX_INTEGER) {
     throw new Error('ERR value is not an integer or out of range');
   }
   return value;
+}
+
+export function addInteger64(value: bigint, delta: bigint): bigint {
+  const result = value + delta;
+  if (result < MIN_INTEGER || result > MAX_INTEGER) {
+    throw new Error('ERR increment or decrement would overflow');
+  }
+  return result;
 }
 
 export function numberIfSafe(value: number | bigint): number | bigint {

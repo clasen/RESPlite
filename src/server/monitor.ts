@@ -5,7 +5,16 @@
 import { encodeSimpleString } from '../resp/encoder.ts';
 import type { CommandContext } from '../types.ts';
 
-const monitorClients = new Map<number, CommandContext>();
+const monitorsByServer = new WeakMap<object, Set<CommandContext>>();
+
+export function monitorClientsFor(server: object): Set<CommandContext> {
+  let clients = monitorsByServer.get(server);
+  if (!clients) {
+    clients = new Set();
+    monitorsByServer.set(server, clients);
+  }
+  return clients;
+}
 
 function escapeArg(value: string): string {
   return value
@@ -37,18 +46,11 @@ function sourceLabel(sourceContext: CommandContext | undefined): string {
   return '[0 ' + label + ']';
 }
 
-export function registerMonitorClient(context: CommandContext | null | undefined): void {
-  if (!context || !context.connectionId) return;
-  monitorClients.set(context.connectionId, context);
-}
-
-export function unregisterMonitorClient(connectionId: number | undefined): void {
-  if (!connectionId) return;
-  monitorClients.delete(connectionId);
-}
-
-export function broadcastMonitorCommand(argv: readonly (Buffer | string)[], sourceContext?: CommandContext): void {
-  if (!Array.isArray(argv) || argv.length === 0) return;
+export function broadcastMonitorCommand(
+  monitorClients: Set<CommandContext>,
+  argv: readonly (Buffer | string)[],
+  sourceContext: CommandContext
+): void {
   if (monitorClients.size === 0) return;
   const line = timestamp() + ' ' + sourceLabel(sourceContext) + ' ' + formatCommand(argv);
   const payload = encodeSimpleString(line);

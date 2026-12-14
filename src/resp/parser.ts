@@ -14,6 +14,15 @@ export type ParsedValue = string | number | Buffer | null | { error: string } | 
  * @returns value and end offset, or null if incomplete
  */
 export function tryParseValue(buf: Buffer, i: number): { value: ParsedValue; end: number } | null {
+  return parseValue(buf, i);
+}
+
+interface ArrayProgress {
+  items: ParsedValue[];
+  position: number;
+}
+
+function parseValue(buf: Buffer, i: number, progress?: ArrayProgress): { value: ParsedValue; end: number } | null {
   if (i >= buf.length) return null;
   const type = String.fromCharCode(buf[i]);
   const lineEnd = buf.indexOf(CRLF_BUF, i + 1);
@@ -42,10 +51,14 @@ export function tryParseValue(buf: Buffer, i: number): { value: ParsedValue; end
     const count = parseInt(buf.subarray(i + 1, lineEnd).toString('ascii'), 10);
     let pos = lineEnd + 2;
     if (count === -1) return { value: null, end: pos };
-    const arr: ParsedValue[] = [];
-    for (let k = 0; k < count; k++) {
-      const next = tryParseValue(buf, pos);
-      if (next === null) return null;
+    const arr = progress?.items ?? [];
+    if (progress?.position) pos = progress.position;
+    for (let k = arr.length; k < count; k++) {
+      const next = parseValue(buf, pos);
+      if (next === null) {
+        if (progress) progress.position = pos;
+        return null;
+      }
       arr.push(next.value);
       pos = next.end;
     }
@@ -55,29 +68,40 @@ export function tryParseValue(buf: Buffer, i: number): { value: ParsedValue; end
   return null;
 }
 
+const EMPTY = Buffer.alloc(0);
+
 export class RESPReader {
-  buffer: Buffer;
+  buffer: Buffer = EMPTY;
+  #storage: Buffer = EMPTY;
+  #progress: ArrayProgress = { items: [], position: 0 };
 
-  constructor() {
-    this.buffer = Buffer.alloc(0);
-  }
-
-  /**
-   * Append data. Call parseCommands() to get complete commands.
-   */
+  /** Borrow complete input chunks and grow private storage only for fragmented frames. */
   feed(chunk: Buffer): void {
-    if (chunk && chunk.length > 0) {
-      this.buffer = Buffer.concat([this.buffer, chunk]);
+    if (!chunk?.length) return;
+    if (!this.buffer.length) {
+      this.buffer = chunk;
+      return;
     }
+    const used = this.buffer.length;
+    const required = used + chunk.length;
+    if (this.#storage.length < required) {
+      const storage = Buffer.allocUnsafe(Math.max(required, used * 2));
+      this.buffer.copy(storage);
+      this.#storage = storage;
+    }
+    chunk.copy(this.#storage, used);
+    this.buffer = this.#storage.subarray(0, required);
   }
 
   /**
    * Parse one RESP value from current buffer. Only consumes buffer when a full value is parsed.
    */
   parseOne(): { value: ParsedValue; done: boolean } {
-    const result = tryParseValue(this.buffer, 0);
+    const result = parseValue(this.buffer, 0, this.#progress);
     if (result === null) return { value: null, done: false };
-    this.buffer = this.buffer.subarray(result.end);
+    this.#progress = { items: [], position: 0 };
+    this.buffer = result.end === this.buffer.length ? EMPTY : this.buffer.subarray(result.end);
+    this.#storage = EMPTY;
     return { value: result.value, done: true };
   }
 
@@ -87,10 +111,9 @@ export class RESPReader {
    */
   parseCommands(): Buffer[][] {
     const commands: Buffer[][] = [];
-    for (;;) {
-      const result = tryParseValue(this.buffer, 0);
-      if (result === null) break;
-      this.buffer = this.buffer.subarray(result.end);
+    while (this.buffer.length) {
+      const result = this.parseOne();
+      if (!result.done) break;
       if (result.value != null && Array.isArray(result.value)) {
         const args = result.value.map((v) =>
           Buffer.isBuffer(v) ? v : v != null ? Buffer.from(String(v)) : Buffer.alloc(0)

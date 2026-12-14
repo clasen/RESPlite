@@ -100,3 +100,20 @@ describe('MONITOR integration', () => {
     }
   });
 });
+
+it('isolates command streams between servers in one process', async () => {
+  const first = await createTestServer();
+  const second = await createTestServer({ commandPolicy: { disabled: ['MONITOR'] } });
+  const client = await createStreamingClient(first.port);
+  try {
+    client.send(argv('MONITOR'));
+    assert.equal(await client.nextValue(), 'OK');
+    await sendCommand(second.port, argv('SET', 'other-server', 'value'));
+    await sendCommand(first.port, argv('GET', 'local'));
+    assert.match(await client.nextValue(), /"GET" "local"/);
+  } finally {
+    client.close();
+    await first.closeAsync();
+    await second.closeAsync();
+  }
+});

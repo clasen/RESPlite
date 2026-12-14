@@ -5,7 +5,7 @@
 import { RESPReader } from '../resp/parser.ts';
 import { compileCommandPolicy, dispatch, resolveCommandName } from '../commands/registry.ts';
 import { encode, encodeSimpleString, encodeError } from '../resp/encoder.ts';
-import { registerMonitorClient, unregisterMonitorClient, broadcastMonitorCommand } from './monitor.ts';
+import { monitorClientsFor, broadcastMonitorCommand } from './monitor.ts';
 import { createPubSubOutput } from '../pubsub/output.ts';
 import { createServerStats } from './stats.ts';
 import { connectionConfig } from './config.ts';
@@ -64,6 +64,7 @@ export function handleConnection(
   const connectionId = ++nextConnectionId;
   const clientAddress = `${socket.remoteAddress ?? 'unknown'}:${socket.remotePort ?? 0}`;
   const compiledCommandPolicy = compileCommandPolicy(commandPolicy);
+  const monitors = monitorClientsFor(services.stats ?? engine);
   const serverStats = services.stats ?? createServerStats();
   serverStats.connectedClients++;
   serverStats.totalConnectionsReceived++;
@@ -252,9 +253,9 @@ export function handleConnection(
     if (pendingReplies && !engine._db.inTransaction) throw new Error('ERR batch transaction was rolled back');
     if (resolvedCommand === 'MONITOR' && !out.error) {
       context.monitorMode = true;
-      registerMonitorClient(context);
+      monitors.add(context);
     } else if (!context.monitorMode) {
-      broadcastMonitorCommand(argv, context);
+      broadcastMonitorCommand(monitors, argv, context);
     }
     if (out.quit) {
       stopped = true;
@@ -295,7 +296,7 @@ export function handleConnection(
     serverStats.connectedClients--;
     if (engine._blockingManager) engine._blockingManager.cancel(connectionId);
     context.pubSub?.disconnect(connectionId);
-    unregisterMonitorClient(connectionId);
+    monitors.delete(context);
   });
 
   socket.on('error', (err) => {

@@ -65,12 +65,7 @@ export function startServer(options: StartServerOptions = {}): void {
       ? createCache({ enabled: false })
       : createCache({ enabled: true, ...(options.cache ?? {}) });
     const engine = createEngine({ db, cache, search: options.search });
-    sweeper = createExpirationSweeper({
-      db,
-      clock: () => Date.now(),
-      sweepIntervalMs: 1000,
-      maxKeysPerSweep: 500,
-    });
+    sweeper = createExpirationSweeper({ db, clock: engine._clock });
     sweeper.start();
 
     server = createServer({ engine, port, connections, commandPolicy: options.commandPolicy ?? null, scripting, scriptingOwner });

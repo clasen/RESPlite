@@ -129,8 +129,7 @@ export async function importKeyFromRedis(
       if (!elements || !elements.length) return { ok: false, skipped: true };
       const valueBuffers = elements.map((e) => toBuffer(e));
       for (const b of valueBuffers) bytes += b.length;
-      lists.rpush(keyBuf, valueBuffers, { updatedAt: now });
-      keys.setExpires(keyBuf, expiresAt, now);
+      lists.replace(keyBuf, valueBuffers, expiresAt, now);
       return { ok: true, bytes };
     }
 

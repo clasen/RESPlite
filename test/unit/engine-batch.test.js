@@ -54,3 +54,31 @@ describe('Engine runBatch', () => {
     }
   });
 });
+
+it('delivers blocked pops only after commit, including script pushes and nested rollback', () => {
+  const db = openDb(':memory:');
+  const engine = createEngine({ db });
+  const manager = engine._blockingManager;
+  const replies = [];
+  const key = Buffer.from('queue');
+  manager.registerWaiter([key], 'BLPOP', 0, value => replies.push([String(value[1]), db.inTransaction]), 1);
+  try {
+    db.exec("CREATE TRIGGER reject_write BEFORE INSERT ON redis_strings BEGIN SELECT RAISE(ROLLBACK, 'abort'); END");
+    assert.throws(() => engine.runBatch(() => {
+      engine.rpush(key, 'lost');
+      engine.set('trigger', 'rollback');
+    }), /abort/);
+    assert.deepEqual(replies, []);
+    assert.equal(manager.blockedClientCount(), 1);
+    engine.runBatch(() => {
+      assert.throws(() => engine.runBatch(() => {
+        engine.lpush(key, 'nested');
+        throw new Error('abort');
+      }), /abort/);
+      engine.runScript(() => engine.rpush(key, 'kept'));
+      assert.deepEqual(replies, []);
+    });
+    assert.deepEqual(replies, [['kept', false]]);
+    assert.equal(engine.llen(key), 0);
+  } finally { db.close(); }
+});

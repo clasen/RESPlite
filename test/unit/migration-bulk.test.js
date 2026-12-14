@@ -4,6 +4,8 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { openDb } from '../../src/storage/sqlite/db.ts';
+import { createEngine } from '../../src/engine/engine.ts';
 import { runBulkImport } from '../../src/migration/bulk.ts';
 import { tmpDbPath } from '../helpers/tmp.js';
 
@@ -142,4 +144,52 @@ describe('runBulkImport concurrency', () => {
     assert.equal(last.eta_seconds, 0);
     assert.equal(last.remaining_keys_estimate, 0);
   });
+});
+
+for (const reason of ['signal', 'failure']) {
+  it(`resumes a partial SCAN page after a ${reason} without losing keys or replaying list items`, async () => {
+    const path = tmpDbPath();
+    const redis = makeFakeRedis({ a: '1', b: '2', c: '3', d: '4' });
+    const cursors = [];
+    redis.scan = async (cursor) => {
+      cursors.push(cursor);
+      if (cursor === 0) return { cursor: 3, keys: ['b'] };
+      if (cursor === 3) return { cursor: 5, keys: ['a', 'c'] };
+      return { cursor: 0, keys: ['d'] };
+    };
+    redis.type = async (key) => key === 'a' ? 'list' : 'string';
+    redis.lRange = async () => ['x', 'y'];
+    const opts = { sourceUri: 'redis://fake', batch_keys: 1 };
+    await assert.rejects(runBulkImport(redis, path, 'resume', {
+      ...opts,
+      onProgress(run) {
+        if (run.scanned_keys !== 2 || run.status !== 'running') return;
+        if (reason === 'failure') throw new Error('checkpoint failure');
+        process.emit('SIGINT');
+      },
+    }), reason === 'signal' ? /interrupted/ : /checkpoint failure/);
+    const run = await runBulkImport(redis, path, 'resume', opts);
+    assert.equal(run.status, 'completed');
+    assert.equal(run.migrated_keys, 4);
+    assert.deepEqual(cursors, [0, 3, 3, 5]);
+    const db = openDb(path);
+    try {
+      const engine = createEngine({ db });
+      assert.deepEqual(engine.lrange('a', 0, -1).map(String), ['x', 'y']);
+      assert.deepEqual(engine.mget(['b', 'c', 'd']).map(String), ['2', '3', '4']);
+    } finally { db.close(); }
+  });
+}
+
+it('replaces a list when SCAN returns its key twice', async () => {
+  const path = tmpDbPath();
+  const redis = makeFakeRedis({});
+  redis.scan = async () => ({ cursor: 0, keys: ['queue', 'queue'] });
+  redis.type = async () => 'list';
+  redis.lRange = async () => ['a', 'b'];
+  await runBulkImport(redis, path, 'duplicate', { sourceUri: 'redis://fake' });
+  const db = openDb(path);
+  try {
+    assert.deepEqual(createEngine({ db }).lrange('queue', 0, -1).map(String), ['a', 'b']);
+  } finally { db.close(); }
 });

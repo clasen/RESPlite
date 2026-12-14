@@ -118,6 +118,12 @@ export function createKeysStorage(db: Database) {
   const countExpired = db.prepare(
     'SELECT COUNT(*) FROM redis_keys WHERE expires_at IS NOT NULL AND expires_at <= ?'
   ).pluck();
+  const liveHashField = (key: string) => `SELECT 1 FROM redis_hashes h
+    WHERE h.key = ${key} AND NOT EXISTS (
+      SELECT 1 FROM redis_hash_field_ttl f
+       WHERE f.key = h.key AND f.field = h.field AND f.expires_at <= ?
+    )`;
+  const hasLiveHashField = db.prepare(liveHashField('?')).pluck();
   // Unary + keeps the planner from driving this through the type or expires_at index of
   // redis_keys, which would visit every hash instead of only those with expired fields.
   const countFieldExpiredHashes = db.prepare(
@@ -126,21 +132,22 @@ export function createKeysStorage(db: Database) {
       WHERE k.key IN (SELECT t.key FROM redis_hash_field_ttl t WHERE t.expires_at <= ?)
         AND +k.type = ?
         AND (k.expires_at IS NULL OR +k.expires_at > ?)
-        AND NOT EXISTS (
-          SELECT 1 FROM redis_hashes h
-           WHERE h.key = k.key
-             AND NOT EXISTS (
-               SELECT 1 FROM redis_hash_field_ttl f
-                WHERE f.key = h.key AND f.field = h.field AND f.expires_at <= ?
-             )
-        )`
+        AND NOT EXISTS (${liveHashField('k.key')})`
   ).pluck();
+  // SQLite's integer rowid is an opaque numeric cursor, even if earlier rows disappear.
   const scanKeys = db.prepare(
-    'SELECT key FROM redis_keys ORDER BY key LIMIT ? OFFSET ?'
-  );
+    `SELECT k.rowid, k.key FROM redis_keys k
+      WHERE k.rowid > ? AND (k.expires_at IS NULL OR k.expires_at > ?)
+        AND (k.type != ${KEY_TYPES.HASH} OR EXISTS (${liveHashField('k.key')}))
+      ORDER BY k.rowid LIMIT ?`
+  ).raw();
 
   return {
     KEY_TYPES,
+
+    hasLiveHashField(key: Buffer, now: number): boolean {
+      return !!hasLiveHashField.get(key, now);
+    },
 
     get(key: Buffer): KeyMeta | null {
       const row = getByKey.get(key);
@@ -261,8 +268,9 @@ export function createKeysStorage(db: Database) {
       return counter.get() - countExpired.get(now) - countFieldExpiredHashes.get(now, KEY_TYPES.HASH, now, now);
     },
 
-    scan(limit: number, offset: number): Buffer[] {
-      return scanKeys.all(limit, offset).map((r) => r.key);
+    scan(limit: number, cursor: number, now: number): { cursor: number; keys: Buffer[] } {
+      const rows = scanKeys.all(cursor, now, now, limit);
+      return { cursor: rows.length < limit ? 0 : rows.at(-1)[0], keys: rows.map(row => row[1]) };
     },
   };
 }

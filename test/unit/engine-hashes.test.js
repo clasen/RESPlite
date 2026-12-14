@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createEngine } from '../../src/engine/engine.ts';
 import { openDb } from '../../src/storage/sqlite/db.ts';
 import { createCache } from '../../src/cache/cache.ts';
+import { dispatch } from '../../src/commands/registry.ts';
 import { handleHmset } from '../../src/commands/hmset.ts';
 import { tmpDbPath } from '../helpers/tmp.js';
 
@@ -555,4 +556,69 @@ describe('Engine hash field TTL', () => {
       /WRONGTYPE/
     );
   });
+});
+
+it('resumes binary HSCAN pages across a field expiry and interleaved scans', () => {
+  const db = openDb(':memory:');
+  let now = 100;
+  const engine = createEngine({ db, clock: () => now });
+  try {
+    const fields = ['', '00', '0000', 'ff'].map(hex => Buffer.from(hex, 'hex'));
+    engine.hset('h', ...fields.flatMap(field => [field, 'value']));
+    engine.hexpire('h', 101, [fields[0]]);
+    const first = engine.hscan('h', 0, { count: 1, noValues: true });
+    assert.deepEqual(first.values, fields.slice(0, 1));
+    now++;
+    const next = engine.hscan('h', first.cursor, { count: 1, noValues: true });
+    assert.deepEqual(next.values, fields.slice(1, 2));
+    engine.hset('other', 'b', '1', 'c', '2');
+    engine.hscan('other', 0, { count: 1 });
+    assert.deepEqual(engine.hscan('h', 1, { count: 2, noValues: true }).values, fields.slice(2));
+  } finally { db.close(); }
+});
+
+it('keeps HINCRBY exact and rejects invalid integers without changing field expiry', () => {
+  const db = openDb(':memory:');
+  const engine = createEngine({ db, clock: () => 100 });
+  const add = delta => dispatch(engine, ['HINCRBY', 'h', 'n', delta].map(arg => Buffer.from(arg)));
+  try {
+    engine.hset('h', 'n', '9abc');
+    assert.match(add('1').error, /hash value is not an integer/);
+    assert.equal(String(engine.hget('h', 'n')), '9abc');
+    engine.hset('h', 'n', '1');
+    engine.hexpire('h', 1100, ['n']);
+    assert.match(add('2.1').error, /integer/);
+    assert.equal(add('9223372036854775806').result, 9223372036854775807n);
+    assert.match(add('1').error, /overflow/);
+    assert.equal(String(engine.hget('h', 'n')), '9223372036854775807');
+    assert.deepEqual(engine.httl('h', ['n']), [1]);
+  } finally { db.close(); }
+});
+
+it('does not reuse a pagination boundary after a hash is replaced', () => {
+  const db = openDb(':memory:');
+  const engine = createEngine({ db });
+  try {
+    engine.hset('h', 'y', '1', 'z', '2');
+    const first = engine.hscan('h', 0, { count: 1 });
+    engine.del(['h']);
+    engine.hset('h', 'a', '3', 'b', '4');
+    assert.deepEqual(engine.hscan('h', first.cursor, { count: 1 }).values.map(String), ['b', '4']);
+  } finally { db.close(); }
+});
+
+it('keeps field expirations when renaming a partially expired hash', () => {
+  const db = openDb(':memory:');
+  let now = 100;
+  const engine = createEngine({ db, clock: () => now });
+  try {
+    engine.hset('old', 'expired', 'x', 'live', 'y');
+    engine.hexpire('old', 110, ['expired']);
+    engine.hexpire('old', 130, ['live']);
+    now = 120;
+    engine.rename('old', 'new');
+    assert.deepEqual(engine.hpttl('new', ['expired', 'live']), [-2, 10]);
+    now = 130;
+    assert.equal(engine.exists(['new']), 0);
+  } finally { db.close(); }
 });

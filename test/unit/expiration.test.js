@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { handleKeys } from '../../src/commands/keys.ts';
 import { createEngine } from '../../src/engine/engine.ts';
 import { createExpirationSweeper } from '../../src/engine/expiration.ts';
 import { openDb } from '../../src/storage/sqlite/db.ts';
@@ -85,4 +86,71 @@ describe('Hash field expiration sweeper', () => {
       }, 120);
     });
   });
+});
+
+it('counts only live deletions and only removes an existing expiry once', () => {
+  const db = openDb(':memory:');
+  const engine = createEngine({ db, clock: () => 100 });
+  try {
+    engine.set('expired', 'v', { pxat: 99 });
+    engine.set('live', 'v', { px: 10 });
+    assert.equal(engine.del(['expired']), 0);
+    assert.equal(engine.persist('live'), true);
+    assert.equal(engine.persist('live'), false);
+  } finally { db.close(); }
+});
+
+it('treats hashes with no live fields as absent for reads and conditional writes', () => {
+  const db = openDb(':memory:');
+  let now = 100;
+  const engine = createEngine({ db, clock: () => now });
+  try {
+    for (const key of ['h', 'nx', 'del']) {
+      engine.hset(key, 'f', 'v');
+      engine.hexpire(key, 110, ['f']);
+    }
+    now = 110;
+    assert.equal(engine.dbsize(), 0);
+    assert.equal(engine.exists(['h']), 0);
+    assert.equal(engine.type('h'), 'none');
+    assert.equal(engine.set('nx', 'new', { nx: true }).written, true);
+    assert.equal(engine.del(['del']), 0);
+  } finally { db.close(); }
+});
+
+it('scans only live keys across pages without skipping neighbors of expired rows', () => {
+  const db = openDb(':memory:');
+  let now = 100;
+  const engine = createEngine({ db, clock: () => now });
+  try {
+    engine.set('a', 'v', { px: 1 });
+    engine.hset('h', 'f', 'v');
+    engine.hexpire('h', 101, ['f']);
+    const live = Array.from({ length: 255 }, (_, i) => 'k' + i);
+    live.push('line\nbreak');
+    for (const key of live) engine.set(key, 'v');
+    now++;
+    let cursor = 0;
+    const keys = [];
+    do {
+      const page = engine.scan(cursor);
+      keys.push(...page.keys.map(String));
+      cursor = page.cursor;
+    } while (cursor);
+    assert.equal(keys.length, live.length);
+    assert.deepEqual(keys.sort(), live.sort());
+    assert.deepEqual(handleKeys(engine, [Buffer.from('*')]).map(String).sort(), live);
+  } finally { db.close(); }
+});
+
+it('continues SCAN after a previously returned key is removed', () => {
+  const db = openDb(':memory:');
+  const engine = createEngine({ db });
+  try {
+    engine.mset(['a', '1', 'b', '2', 'c', '3']);
+    const page = engine.scan(0, { count: 1 });
+    engine.del(page.keys);
+    const remaining = engine.scan(page.cursor).keys;
+    assert.deepEqual([...page.keys, ...remaining].map(String).sort(), ['a', 'b', 'c']);
+  } finally { db.close(); }
 });

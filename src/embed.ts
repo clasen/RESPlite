@@ -15,6 +15,7 @@
 import net from 'node:net';
 import path from 'node:path';
 import { handleConnection } from './server/connection.ts';
+import { createExpirationSweeper } from './engine/expiration.ts';
 import { createEngine } from './engine/engine.ts';
 import { createCache } from './cache/cache.ts';
 import { openDb } from './storage/sqlite/db.ts';
@@ -162,6 +163,7 @@ export async function createRESPlite({
   scripting?.attach(scriptingOwner);
   let db: Database | undefined;
   let server: Server | undefined;
+  let sweeper: ReturnType<typeof createExpirationSweeper> | undefined;
   const connections = new Set<Socket>();
   try {
     const compiledCommandPolicy = compileCommandPolicy(commandPolicy);
@@ -170,6 +172,7 @@ export async function createRESPlite({
       ? createCache({ enabled: false })
       : createCache({ enabled: true, ...(cacheOptions ?? {}) });
     const engine = createEngine({ db, cache, search });
+    sweeper = createExpirationSweeper({ db, clock: engine._clock });
     const pubSub = createPubSubBroker();
     const stats = createServerStats();
     server = net.createServer((socket) => {
@@ -191,6 +194,7 @@ export async function createRESPlite({
       server!.once('listening', onListening);
       server!.listen(port, host);
     });
+    sweeper.start();
   } catch (error) {
     scripting?.close();
     try {
@@ -217,6 +221,7 @@ export async function createRESPlite({
   const close = (): Promise<void> => {
     if (closePromise) return closePromise;
     removeSignalHandlers();
+    sweeper?.stop();
     closePromise = new Promise<void>((resolve, reject) => {
       for (const socket of connections) {
         socket.destroy();

@@ -52,6 +52,7 @@ export function createBlockingManager(engine: BlockingEngine, opts: BlockingMana
   const waitersByKey = new Map<string, Array<{ waiter: Waiter }>>();
   /** connectionId -> waiters for cancel */
   const waitersByConnection = new Map<ConnectionId, Set<Waiter>>();
+  let deliveries: { waiter: Waiter; value: [Buffer, Buffer] }[] | null = null;
   let totalWaiters = 0;
   let deferredKeys: Map<string, Buffer> | null = null;
 
@@ -72,10 +73,33 @@ export function createBlockingManager(engine: BlockingEngine, opts: BlockingMana
     totalWaiters--;
   }
 
-  /**
-   * Try to satisfy one waiter: scan keys in order, pop from first non-empty.
-   * @returns true if waiter was satisfied and removed
-   */
+  function deliver(waiter: Waiter, value: [Buffer, Buffer]): void {
+    removeWaiterFromQueues(waiter);
+    if (waiter.timer) clearTimeout(waiter.timer);
+    waiter.resolve(value);
+  }
+
+  // Pop in command order, but keep the waiter in its FIFO position until commit.
+  function runBatch<T>(transaction: () => T): T {
+    if (totalWaiters === 0) return transaction();
+    const outer = deliveries === null;
+    const pending = deliveries ??= [];
+    const start = pending.length;
+    let result: T;
+    try {
+      result = transaction();
+    } catch (error) {
+      for (const { waiter } of pending.splice(start)) waiter.completed = false;
+      if (outer) deliveries = null;
+      throw error;
+    }
+    if (outer) {
+      deliveries = null;
+      for (const { waiter, value } of pending) deliver(waiter, value);
+    }
+    return result;
+  }
+
   function tryWake(waiter: Waiter): boolean {
     if (waiter.completed || waiter.canceled) return false;
     for (const key of waiter.keys) {
@@ -86,8 +110,9 @@ export function createBlockingManager(engine: BlockingEngine, opts: BlockingMana
             : engine.rpop(key, null);
         if (val != null) {
           waiter.completed = true;
-          removeWaiterFromQueues(waiter);
-          waiter.resolve([key, val as Buffer]);
+          const value: [Buffer, Buffer] = [key, val as Buffer];
+          if (deliveries) deliveries.push({ waiter, value });
+          else deliver(waiter, value);
           return true;
         }
       } catch (_) {
@@ -169,21 +194,14 @@ export function createBlockingManager(engine: BlockingEngine, opts: BlockingMana
    * Called after LPUSH/RPUSH on key. Wake at most one waiter (oldest for this key).
    * @param key - key that received the push
    */
-  function wakeup(key: Buffer | string): void {
+  function wakeup(key: Buffer | string): boolean {
     const mapKey = toMapKey(key);
     if (deferredKeys) {
       deferredKeys.set(mapKey, Buffer.from(key));
-      return;
+      return false;
     }
-    const q = waitersByKey.get(mapKey);
-    if (!q || q.length === 0) return;
-    const ref = q[0];
-    const waiter = ref.waiter;
-    if (waiter.canceled || waiter.completed) {
-      removeWaiterFromQueues(waiter);
-      return;
-    }
-    tryWake(waiter);
+    const ref = waitersByKey.get(mapKey)?.find(({ waiter }) => !waiter.completed && !waiter.canceled);
+    return ref ? tryWake(ref.waiter) : false;
   }
 
   /**
@@ -212,14 +230,13 @@ export function createBlockingManager(engine: BlockingEngine, opts: BlockingMana
     flushWakeups() {
       const pending = deferredKeys!;
       deferredKeys = null;
-      for (const [mapKey, key] of pending) {
-        let previousLength: number;
-        do {
-          previousLength = waitersByKey.get(mapKey)?.length ?? 0;
-          wakeup(key);
-        } while ((waitersByKey.get(mapKey)?.length ?? 0) < previousLength);
+      for (const key of pending.values()) {
+        while (wakeup(key)) {
+          // Keep serving until the list or its wait queue is empty.
+        }
       }
     },
+    runBatch,
     registerWaiter,
     wakeup,
     cancel,

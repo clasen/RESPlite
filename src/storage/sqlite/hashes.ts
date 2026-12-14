@@ -5,6 +5,7 @@
  * HSET clears a field's TTL, lazy-expiration prunes stale fields.
  */
 
+import { addInteger64, numberIfSafe, parseInteger64 } from '../../util/integers.ts';
 import { KEY_TYPES } from './schema.ts';
 import { runInTransaction } from './tx.ts';
 import type Database from './driver.ts';
@@ -43,11 +44,16 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
           )`
     )
     .raw(true);
+  // A single seek hint accelerates sequential HSCAN calls. Arbitrary numeric
+  // cursors and interleaved scans still work without keeping per-client state.
+  const firstField = Buffer.alloc(0);
+  const scanVersion = db.prepare('SELECT total_changes() AS changes, data_version AS version FROM pragma_data_version');
+  let scanHint: { key: Buffer; offset: number; lowerBound: Buffer; changes: number; version: number } | undefined;
   const scanLiveStmt = db
     .prepare(
       `SELECT h.field, h.value
          FROM redis_hashes h
-        WHERE h.key = ?
+        WHERE h.key = ? AND h.field >= ?
           AND NOT EXISTS (
             SELECT 1 FROM redis_hash_field_ttl t
              WHERE t.key = h.key AND t.field = h.field AND t.expires_at <= ?
@@ -57,7 +63,7 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
     )
     .raw(true);
   const scanStmt = db
-    .prepare('SELECT field, value FROM redis_hashes WHERE key = ? ORDER BY field LIMIT ? OFFSET ?')
+    .prepare('SELECT field, value FROM redis_hashes WHERE key = ? AND field >= ? ORDER BY field LIMIT ? OFFSET ?')
     .raw(true);
   const insertStmt = db.prepare(
     `INSERT INTO redis_hashes (key, field, value) VALUES (?, ?, ?)
@@ -80,6 +86,9 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
   const upsertFieldTtlStmt = db.prepare(
     `INSERT INTO redis_hash_field_ttl (key, field, expires_at) VALUES (?, ?, ?)
      ON CONFLICT(key, field) DO UPDATE SET expires_at = excluded.expires_at`
+  );
+  const copyFieldTtlsStmt = db.prepare(
+    'INSERT INTO redis_hash_field_ttl (key, field, expires_at) SELECT ?, field, expires_at FROM redis_hash_field_ttl WHERE key = ?'
   );
   const deleteFieldTtlStmt = db.prepare('DELETE FROM redis_hash_field_ttl WHERE key = ? AND field = ?');
   const fieldStateListStmts = new Map<number, Statement>();
@@ -296,8 +305,24 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
     getAllWithMeta,
 
     scan(key: Buffer, limit: number, offset: number): Buffer[] {
-      if (!hasAnyTtlStmt.get(key)) return scanStmt.all(key, limit, offset).flat();
-      return scanLiveStmt.all(key, clock(), limit, offset).flat();
+      const { changes, version } = scanVersion.get();
+      const hint = scanHint?.offset === offset && scanHint.changes === changes
+        && scanHint.version === version && scanHint.key.equals(key) ? scanHint : undefined;
+      const start = hint ? hint.lowerBound : firstField;
+      const skip = hint ? 0 : offset;
+      const rows = hasAnyTtlStmt.get(key)
+        ? scanLiveStmt.all(key, start, clock(), limit, skip)
+        : scanStmt.all(key, start, limit, skip);
+      scanHint = undefined;
+      if (rows.length && rows.length === limit) {
+        // Appending zero gives the smallest BLOB strictly greater than the last field.
+        const field: Buffer = rows.at(-1)[0];
+        const lowerBound = Buffer.alloc(field.length + 1);
+        field.copy(lowerBound);
+        scanHint = { key: Buffer.from(key), offset: offset + rows.length, lowerBound, changes, version };
+        if (db.inTransaction) db.onRollback(() => { scanHint = undefined; });
+      }
+      return rows.flat();
     },
 
     set(key: Buffer, field: Buffer, value: Buffer, options: HashWriteOptions = {}): number {
@@ -382,7 +407,7 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
       return n;
     },
 
-    incr(key: Buffer, field: Buffer, delta: number, options: HashWriteOptions = {}): number {
+    incr(key: Buffer, field: Buffer, delta: bigint, options: HashWriteOptions = {}): number | bigint {
       return runInTransaction(db, () => {
         const now = options.updatedAt ?? clock();
         let meta = Object.prototype.hasOwnProperty.call(options, 'existingMeta')
@@ -392,12 +417,18 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
           throw new Error('WRONGTYPE Operation against a key holding the wrong kind of value');
         }
         const state = getFieldStateStmt.get(key, field);
-        expireFieldIfDue(key, field, now, state);
-        meta = keys.get(key);
-        const cur = state && (state.expiresAt == null || state.expiresAt > now) ? state : null;
-        const num = cur == null ? 0 : parseInt(cur.value.toString('utf8'), 10);
-        if (Number.isNaN(num)) throw new Error('ERR hash value is not an integer');
-        const next = num + delta;
+        const expired = expireFieldIfDue(key, field, now, state);
+        if (expired) meta = keys.get(key);
+        const cur = expired ? null : state;
+        let current = 0n;
+        if (cur) {
+          try {
+            current = parseInteger64(cur.value);
+          } catch {
+            throw new Error('ERR hash value is not an integer');
+          }
+        }
+        const next = addInteger64(current, delta);
 
         if (!meta) {
           keys.set(key, KEY_TYPES.HASH, { updatedAt: now, hashCount: 0, existingMeta: null });
@@ -413,7 +444,7 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
           if (meta) keys.incrHashCount(key, 1, { touchUpdatedAt: false });
           else keys.setHashCount(key, 1, { touchUpdatedAt: false });
         }
-        return next;
+        return numberIfSafe(next);
       });
     },
 
@@ -550,6 +581,7 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
       for (const row of rows) {
         insertStmt.run(newKey, row[0], row[1]);
       }
+      copyFieldTtlsStmt.run(newKey, oldKey);
       const sourceMeta = keys.get(oldKey);
       const nextCount = sourceMeta && sourceMeta.hashCount != null ? sourceMeta.hashCount : rows.length;
       keys.setHashCount(newKey, nextCount, { touchUpdatedAt: false });

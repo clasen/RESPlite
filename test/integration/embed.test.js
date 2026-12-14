@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -445,4 +446,24 @@ describe('createRESPliteGroup', () => {
       await blocker.close();
     }
   });
+});
+
+it('sweeps expired embedded keys without reads', async () => {
+  const path = tmpDbPath();
+  const server = await createRESPlite({ db: path });
+  const client = await redisClient(server.port);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    await client.set('expired', 'v', { PX: 10 });
+    const count = db.prepare('SELECT COUNT(*) AS n FROM redis_keys');
+    const deadline = Date.now() + 3000;
+    while (count.get().n && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(count.get().n, 0);
+  } finally {
+    db.close();
+    await client.quit();
+    await server.close();
+  }
 });

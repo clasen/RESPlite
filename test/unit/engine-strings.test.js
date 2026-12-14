@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { dispatch } from '../../src/commands/registry.ts';
 import { createEngine } from '../../src/engine/engine.ts';
 import { openDb } from '../../src/storage/sqlite/db.ts';
 import { createCache } from '../../src/cache/cache.ts';
@@ -439,6 +440,46 @@ describe('Engine string cache', () => {
       assert.equal(reply.written, true);
       assert.equal(reply.previous.toString(), 'old');
       assert.equal(engine.get('key').toString(), 'new');
+    } finally { db.close(); }
+  });
+});
+
+describe('Integer mutations', () => {
+  it('preserves the absolute expiry in SQLite and cache across all four commands', () => {
+    const db = openDb(':memory:');
+    let now = 1000;
+    const engine = createEngine({ db, cache: createCache(), clock: () => now });
+    try {
+      engine.set('n', '1', { px: 500 });
+      for (const name of ['incr', 'decr', 'incrby', 'decrby']) {
+        now += 100;
+        engine[name]('n', 3);
+        assert.equal(engine.pttl('n'), 1500 - now);
+      }
+      now = 1500;
+      assert.equal(engine.get('n'), null);
+    } finally { db.close(); }
+  });
+
+  it('rejects partial integers and overflow without changing the counter', () => {
+    const db = openDb(':memory:');
+    const engine = createEngine({ db });
+    const run = (...args) => dispatch(engine, args.map(arg => Buffer.from(arg)));
+    try {
+      for (const bad of ['9abc', '41.9', '01', '+2', '9223372036854775808']) {
+        engine.set('n', bad);
+        assert.match(run('INCR', 'n').error, /integer/);
+        assert.equal(String(engine.get('n')), bad);
+        engine.set('n', '1');
+        for (const cmd of ['INCRBY', 'DECRBY']) assert.match(run(cmd, 'n', bad).error, /integer/);
+        assert.equal(String(engine.get('n')), '1');
+      }
+      assert.equal(encode(run('INCRBY', 'n', '9007199254740992').result).toString(), ':9007199254740993\r\n');
+      for (const [cmd, limit] of [['INCR', '9223372036854775807'], ['DECR', '-9223372036854775808']]) {
+        engine.set('n', limit);
+        assert.match(run(cmd, 'n').error, /overflow/);
+        assert.equal(String(engine.get('n')), limit);
+      }
     } finally { db.close(); }
   });
 });

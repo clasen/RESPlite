@@ -15,7 +15,7 @@ import { createBlockingManager } from '../blocking/manager.ts';
 import { runInTransaction } from '../storage/sqlite/tx.ts';
 import { matchPattern } from '../util/patterns.ts';
 import { expectString, expectHash, expectSet, expectList, expectZset, typeName } from './validate.ts';
-import { parseInteger, parseInteger64, numberIfSafe } from '../util/integers.ts';
+import { addInteger64, parseInteger, parseInteger64, numberIfSafe } from '../util/integers.ts';
 import { asKey, asValue } from '../util/buffers.ts';
 import type Database from '../storage/sqlite/driver.ts';
 import type { Cache, CacheValues } from '../cache/cache.ts';
@@ -369,7 +369,7 @@ export function createEngine(opts: EngineOptions) {
     return meta ? meta.version + 1 : 1;
   }
 
-  function _incrBy(key: KeyInput, delta: number): number {
+  function _incrBy(key: KeyInput, delta: bigint): number | bigint {
     const k = asKey(key);
     const cached = readCachedString(k);
     const meta = getKeyMeta(k);
@@ -377,23 +377,39 @@ export function createEngine(opts: EngineOptions) {
     const cur = meta
       ? (cached !== CACHE_MISS ? cached : strings.get(k))
       : null;
-    const num = cur == null ? 0 : parseInt(cur.toString('utf8'), 10);
-    if (Number.isNaN(num)) throw new Error('ERR value is not an integer or out of range');
-    const next = num + delta;
+    const next = addInteger64(cur == null ? 0n : parseInteger64(cur), delta);
     const value = Buffer.from(String(next), 'utf8');
-    strings.set(k, value, { existingMeta: meta });
-    cacheString(k, value, { version: versionAfterWrite(meta), expiresAt: null });
-    return next;
+    const expiresAt = meta?.expiresAt ?? null;
+    strings.set(k, value, { existingMeta: meta, expiresAt });
+    cacheString(k, value, { version: versionAfterWrite(meta), expiresAt });
+    return numberIfSafe(next);
   }
 
-  function getKeyMeta(key: KeyInput, now: number = clock()): KeyMeta | null {
-    const k = Buffer.isBuffer(key) ? key : asKey(key);
+  function getUnexpiredMeta(k: Buffer, now: number): KeyMeta | null {
     const meta = keys.get(k);
     if (meta && meta.expiresAt != null && meta.expiresAt <= now) {
       keys.delete(k);
       invalidateCachedKey(k);
       return null;
     }
+    return meta;
+  }
+
+  function getKeyMeta(key: KeyInput, now: number = clock()): KeyMeta | null {
+    const k = asKey(key);
+    const meta = getUnexpiredMeta(k, now);
+    if (meta?.type === KEY_TYPES.HASH && !keys.hasLiveHashField(k, now)) {
+      keys.delete(k);
+      invalidateCachedKey(k);
+      return null;
+    }
+    return meta;
+  }
+
+  // Field operations already check field expiration in storage, including the last field.
+  function getHashFieldMeta(key: Buffer): KeyMeta | null {
+    const meta = getUnexpiredMeta(key, clock());
+    expectHash(meta);
     return meta;
   }
 
@@ -425,7 +441,7 @@ export function createEngine(opts: EngineOptions) {
     set(key: KeyInput, value: KeyInput, options: SetOptions = {}) {
       const k = asKey(key);
       const v = asValue(value);
-      let writtenMeta: KeyMeta | null | undefined;
+      let writtenMeta: CacheMeta | undefined;
       // Acquire the write lock before reading the condition, including across connections.
       const result = db.transaction(() => {
         const now = clock();
@@ -448,8 +464,11 @@ export function createEngine(opts: EngineOptions) {
         if ((options.nx === true && existingMeta != null)
           || (options.xx === true && existingMeta == null)) return { written: false, previous };
         if (options.keepttl === true) expiresAt = existingMeta ? existingMeta.expiresAt : null;
-        strings.set(k, v, { expiresAt, existingMeta, replaceForeignType: true });
-        writtenMeta = keys.get(k);
+        strings.setInTransaction(k, v, { expiresAt, existingMeta, replaceForeignType: true });
+        writtenMeta = {
+          version: existingMeta?.type === KEY_TYPES.STRING ? versionAfterWrite(existingMeta) : 1,
+          expiresAt,
+        };
         return { written: true, previous };
       }).immediate();
       if (result.written) cacheString(k, v, writtenMeta!);
@@ -521,7 +540,7 @@ export function createEngine(opts: EngineOptions) {
       let n = 0;
       for (const key of keysToDelete) {
         const k = asKey(key);
-        if (keys.get(k)) {
+        if (getKeyMeta(k)) {
           keys.delete(k);
           n++;
         }
@@ -591,26 +610,26 @@ export function createEngine(opts: EngineOptions) {
     persist(key: KeyInput) {
       const k = asKey(key);
       const meta = getKeyMeta(key);
-      if (!meta) return false;
+      if (meta?.expiresAt == null) return false;
       keys.setExpires(k, null);
       invalidateCachedKey(k);
       return true;
     },
 
     incr(key: KeyInput) {
-      return _incrBy(key, 1);
+      return _incrBy(key, 1n);
     },
 
     decr(key: KeyInput) {
-      return _incrBy(key, -1);
+      return _incrBy(key, -1n);
     },
 
-    incrby(key: KeyInput, delta: number) {
-      return _incrBy(key, delta);
+    incrby(key: KeyInput, delta: NumericInput) {
+      return _incrBy(key, parseInteger64(delta));
     },
 
-    decrby(key: KeyInput, delta: number) {
-      return _incrBy(key, -delta);
+    decrby(key: KeyInput, delta: NumericInput) {
+      return _incrBy(key, -parseInteger64(delta));
     },
 
     hset(key: KeyInput, ...pairs: KeyInput[]) {
@@ -637,9 +656,8 @@ export function createEngine(opts: EngineOptions) {
       const f = asKey(field);
       const cached = readCachedHash(k);
       if (cached !== CACHE_MISS) return cached ? readCachedHashField(cached, f) : null;
-      const meta = getKeyMeta(k);
+      const meta = getHashFieldMeta(k);
       if (!meta) return null;
-      expectHash(meta);
       return hashes.get(k, f);
     },
 
@@ -651,9 +669,8 @@ export function createEngine(opts: EngineOptions) {
         if (!cached) return fields.map(() => null);
         return fieldBuffers.map((f) => readCachedHashField(cached, f));
       }
-      const meta = getKeyMeta(k);
+      const meta = getHashFieldMeta(k);
       if (!meta) return fields.map(() => null);
-      expectHash(meta);
       return fieldBuffers.map((f) => hashes.get(k, f));
     },
 
@@ -661,9 +678,8 @@ export function createEngine(opts: EngineOptions) {
       const k = asKey(key);
       const cached = readCachedHash(k);
       if (cached !== CACHE_MISS) return cached ? copyCachedHashFlat(cached) : [];
-      const meta = getKeyMeta(k);
+      const meta = getHashFieldMeta(k);
       if (!meta) return [];
-      expectHash(meta);
       const { values, hasFieldTtl } = hashes.getAllWithMeta(k);
       if (!hasFieldTtl) cacheHash(k, values, meta);
       return values;
@@ -692,9 +708,8 @@ export function createEngine(opts: EngineOptions) {
       const k = asKey(key);
       const offset = Number(cursor);
       const count = options.count ?? 10;
-      const meta = getKeyMeta(k);
+      const meta = getHashFieldMeta(k);
       if (!meta) return { cursor: 0, values: [] };
-      expectHash(meta);
 
       const flat = hashes.scan(k, count, offset);
       const values: Buffer[] = [];
@@ -714,9 +729,8 @@ export function createEngine(opts: EngineOptions) {
 
     hrandfield(key: KeyInput, count: number | null = null, { withValues = false }: { withValues?: boolean } = {}) {
       const k = asKey(key);
-      const meta = getKeyMeta(k);
+      const meta = getHashFieldMeta(k);
       if (!meta) return count == null ? null : [];
-      expectHash(meta);
 
       let entries: Array<[Buffer, Buffer]>;
       const cached = readCachedHash(k);
@@ -767,9 +781,8 @@ export function createEngine(opts: EngineOptions) {
       const k = asKey(key);
       const cached = readCachedHash(k);
       if (cached !== CACHE_MISS) return cached ? cached.size : 0;
-      const meta = getKeyMeta(k);
+      const meta = getHashFieldMeta(k);
       if (!meta) return 0;
-      expectHash(meta);
       return hashes.count(k, { existingMeta: meta });
     },
 
@@ -781,9 +794,7 @@ export function createEngine(opts: EngineOptions) {
     hincrby(key: KeyInput, field: KeyInput, amount: NumericInput) {
       const k = asKey(key);
       const existingMeta = getKeyMeta(k);
-      const amt = parseInt(Buffer.isBuffer(amount) ? amount.toString() : String(amount), 10);
-      if (Number.isNaN(amt)) throw new Error('ERR value is not an integer or out of range');
-      const next = hashes.incr(k, asKey(field), amt, { existingMeta });
+      const next = hashes.incr(k, asKey(field), parseInteger64(amount), { existingMeta });
       invalidateCachedKey(k);
       return next;
     },
@@ -812,9 +823,7 @@ export function createEngine(opts: EngineOptions) {
       { condition = null }: { condition?: HashFieldExpireCondition | null } = {}
     ) {
       const k = asKey(key);
-      const meta = getKeyMeta(key);
-      if (!meta) return fields.map(() => -2);
-      expectHash(meta);
+      if (!getHashFieldMeta(k)) return fields.map(() => -2);
       try {
         return runInTransaction(db, () => (
           fields.map((f) => hashes.setFieldExpire(k, asKey(f), expiresAtMs, { condition }))
@@ -829,9 +838,7 @@ export function createEngine(opts: EngineOptions) {
      */
     httl(key: KeyInput, fields: KeyInput[]) {
       const k = asKey(key);
-      const meta = getKeyMeta(key);
-      if (!meta) return fields.map(() => -2);
-      expectHash(meta);
+      if (!getHashFieldMeta(k)) return fields.map(() => -2);
       let expired = false;
       const values = fields.map((f) => {
         const result = hashes.getFieldTtl(k, asKey(f));
@@ -845,9 +852,7 @@ export function createEngine(opts: EngineOptions) {
 
     hpttl(key: KeyInput, fields: KeyInput[]) {
       const k = asKey(key);
-      const meta = getKeyMeta(key);
-      if (!meta) return fields.map(() => -2);
-      expectHash(meta);
+      if (!getHashFieldMeta(k)) return fields.map(() => -2);
       let expired = false;
       const values = fields.map((field) => {
         const result = hashes.getFieldTtl(k, asKey(field));
@@ -860,9 +865,7 @@ export function createEngine(opts: EngineOptions) {
 
     hexpiretime(key: KeyInput, fields: KeyInput[], { milliseconds = false }: { milliseconds?: boolean } = {}) {
       const k = asKey(key);
-      const meta = getKeyMeta(key);
-      if (!meta) return fields.map(() => -2);
-      expectHash(meta);
+      if (!getHashFieldMeta(k)) return fields.map(() => -2);
       let expired = false;
       const values = fields.map((field) => {
         const result = hashes.getFieldExpireAt(k, asKey(field));
@@ -879,9 +882,7 @@ export function createEngine(opts: EngineOptions) {
      */
     hpersist(key: KeyInput, fields: KeyInput[]) {
       const k = asKey(key);
-      const meta = getKeyMeta(key);
-      if (!meta) return fields.map(() => -2);
-      expectHash(meta);
+      if (!getHashFieldMeta(k)) return fields.map(() => -2);
       try {
         return runInTransaction(db, () => fields.map((f) => hashes.persistField(k, asKey(f))));
       } finally {
@@ -1376,10 +1377,7 @@ export function createEngine(opts: EngineOptions) {
 
     scan(cursor: string | number, options: ScanOptions = {}) {
       const count = options.count ?? 10;
-      const offset = parseInt(String(cursor), 10) || 0;
-      const keysList = keys.scan(count, offset);
-      const nextCursor = keysList.length < count ? 0 : offset + keysList.length;
-      return { cursor: nextCursor, keys: keysList };
+      return keys.scan(count, Number(cursor), clock());
     },
 
     rename(key: KeyInput, newkey: KeyInput) {
@@ -1440,7 +1438,7 @@ export function createEngine(opts: EngineOptions) {
      */
     runBatch<T>(fn: () => T): T {
       try {
-        return db.transaction(fn).immediate();
+        return this._blockingManager!.runBatch(db.transaction(fn).immediate);
       } catch (err) {
         cache?.clear();
         throw err;

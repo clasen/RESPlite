@@ -50,6 +50,11 @@ export function createStringsStorage(db: Database, keys: KeysStorage) {
       return row ? row.value : null;
     },
 
+    setInTransaction(key: Buffer, value: Buffer, options: StringSetOptions): void {
+      if (!db.inTransaction) throw new Error('String write requires a transaction');
+      _setOne(key, value, options);
+    },
+
     set(key: Buffer, value: Buffer, options: StringSetOptions = {}): void {
       runInTransaction(db, () => _setOne(key, value, options));
     },

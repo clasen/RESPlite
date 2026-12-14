@@ -148,6 +148,10 @@ export async function runBulkImport(
     let error_keys = resume ? (run.error_keys || 0) : 0;
     let migrated_bytes = resume ? (run.migrated_bytes || 0) : 0;
 
+    if (run.status === RUN_STATUS.ABORTED || run.status === RUN_STATUS.FAILED) {
+      setRunStatus(db, runId, RUN_STATUS.RUNNING);
+      updateBulkProgress(db, runId, { last_error: null });
+    }
     if (!resume) {
       updateBulkProgress(db, runId, { scan_cursor: String(cursor), scanned_keys, migrated_keys, skipped_keys, error_keys, migrated_bytes });
     }
@@ -170,29 +174,28 @@ export async function runBulkImport(
       }
     }
 
-    outer: do {
+    function progress() {
+      return { scan_cursor: String(cursor), scanned_keys, migrated_keys, skipped_keys, error_keys, migrated_bytes };
+    }
+
+    async function canContinue() {
       run = getRun(db, runId);
-      if (run && run.status === RUN_STATUS.ABORTED) break;
-      if (abortRequested) break;
-      while (run && run.status === RUN_STATUS.PAUSED) {
+      while (!abortRequested && run?.status === RUN_STATUS.PAUSED) {
         await sleep(2000);
         run = getRun(db, runId);
       }
+      if (run?.status === RUN_STATUS.ABORTED) abortRequested = true;
+      return !abortRequested;
+    }
 
+    outer: do {
+      if (!await canContinue()) break;
       const result = await redisClient.scan(cursor, { COUNT: scan_count });
       const parsed = parseScanResult(result);
-      cursor = parsed.cursor;
-      const keyList = parsed.keys || [];
+      const keyList = parsed.keys;
 
       for (let i = 0; i < keyList.length; i += workerCount) {
-        if (abortRequested) break outer;
-        run = getRun(db, runId);
-        if (run && run.status === RUN_STATUS.ABORTED) break outer;
-        while (run && run.status === RUN_STATUS.PAUSED) {
-          await sleep(2000);
-          run = getRun(db, runId);
-        }
-
+        if (!await canContinue()) break outer;
         const chunk = keyList.slice(i, i + workerCount);
         const results = await Promise.all(
           chunk.map(async (keyName: string) => {
@@ -223,33 +226,23 @@ export async function runBulkImport(
             batchBytes >= batch_bytes ||
             now2 - lastCheckpointTime >= checkpoint_interval_sec * 1000;
           if (shouldCheckpoint) {
-            updateBulkProgress(db, runId, {
-              scan_cursor: String(cursor),
-              scanned_keys,
-              migrated_keys,
-              skipped_keys,
-              error_keys,
-              migrated_bytes,
-            });
             lastCheckpointTime = now2;
             batchScanned = 0;
             batchBytes = 0;
-            run = getRun(db, runId);
-            if (onProgress && run) onProgress(buildProgressPayload(run, startedAtMs, estimated_total_keys));
+            if (onProgress && run) {
+              onProgress(buildProgressPayload({ ...run, ...progress() }, startedAtMs, estimated_total_keys));
+            }
           }
         }
       }
+      // A SCAN cursor points beyond its entire page. Persist counters and cursor
+      // together only after all its writes, so an interrupted page can be replayed.
+      if (abortRequested) break;
+      cursor = parsed.cursor;
+      if (cursor !== 0) updateBulkProgress(db, runId, progress());
     } while (cursor !== 0);
 
     if (abortRequested) {
-      updateBulkProgress(db, runId, {
-        scan_cursor: String(cursor),
-        scanned_keys,
-        migrated_keys,
-        skipped_keys,
-        error_keys,
-        migrated_bytes,
-      });
       setRunStatus(db, runId, RUN_STATUS.ABORTED);
       run = getRun(db, runId);
       if (onProgress && run) onProgress(buildProgressPayload(run, startedAtMs, estimated_total_keys));
@@ -258,15 +251,10 @@ export async function runBulkImport(
       throw err;
     }
 
-    updateBulkProgress(db, runId, {
-      scan_cursor: '0',
-      scanned_keys,
-      migrated_keys,
-      skipped_keys,
-      error_keys,
-      migrated_bytes,
-    });
-    setRunStatus(db, runId, RUN_STATUS.COMPLETED);
+    db.transaction(() => {
+      updateBulkProgress(db, runId, progress());
+      setRunStatus(db, runId, RUN_STATUS.COMPLETED);
+    })();
     run = getRun(db, runId);
     if (onProgress && run) onProgress(buildProgressPayload(run, startedAtMs, estimated_total_keys));
     return run;
