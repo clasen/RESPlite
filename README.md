@@ -15,25 +15,21 @@ It is not a Redis clone. It covers a practical subset of commands that map natur
 - **Full-text search** — FT.\* commands via SQLite FTS5.
 - **Simple queues** — lists with BLPOP/BRPOP.
 
-### When RESPLite beats Redis in Docker
+### Comparing local and container deployments
 
-Building this project surfaced a clear finding: **Redis running inside Docker** on the same host can have **worse latency** than **RESPLite running locally**. Docker's virtual network adds overhead that is avoided when RESPLite runs directly on the host. Results remain workload- and host-dependent; use the benchmark below to check your own deployment.
+A local RESPLite process can have lower latency than Redis in Docker on the same host. Docker networking adds overhead, so [benchmark your deployment](#benchmark-redis-vs-resplite) with the network path your clients use. The [version benchmarks](#version-benchmarks) compare two releases of RESPLite on the same host.
 
-The strongest use case is **migrating a non-replicated Redis instance that has grown large** (tens of GB). You don't need to manage replicas, AOF, or RDB. Once migrated, you get a single SQLite file and latency that is good enough for most workloads. The built-in migration tooling (see [Migration from Redis](#migration-from-redis)) handles datasets of that size with minimal downtime.
+If you run a large Redis instance without replicas, see [Migration from Redis](#migration-from-redis) for a walkthrough of the bulk import, dirty-key tracking, and cutover to SQLite.
 
-### Benchmark snapshot
+## What's new in 3.0.0
 
-Representative results against a native Redis 8.4 on the same host (10k iterations per suite). RESPLite leads on most reads; Redis keeps the lead on write-heavy multi-command suites:
+- Integer counters now support the full signed 64-bit range. If you call `createEngine()` directly, [update your counter handling](#upgrading-from-2x) for `number | bigint` results. RESP2 clients still receive integer replies.
+- Incrementing or decrementing a string counter preserves its TTL. `RENAME` preserves hash field expirations, and a hash disappears when its last field expires. Servers started with `createRESPlite()` now clean up expired data in the background.
+- `MONITOR` only sees commands on its own server. A blocked `BLPOP` or `BRPOP` receives an item after the write batch commits. If the batch rolls back, the client keeps waiting.
+- The Redis importer saves its position after each complete `SCAN` page. Replaying a page replaces lists without duplicating their elements.
+- `SCAN` and sequential `HSCAN` calls can skip earlier pages. `KEYS` avoids a lookup per key, `SET` does less database work, and the RESP parser copies less data when a large command arrives in chunks.
 
-| Suite         | Redis (native) | RESPLite (default) |
-|---------------|----------------|--------------------|
-| PING          | 14.31K/s       | 25.74K/s           |
-| SET+GET       | 7.26K/s        | 11.09K/s           |
-| HSET+HGET     | 7.32K/s        | 11.43K/s           |
-| ZADD+ZRANGE   | 12.99K/s       | 11.53K/s           |
-| LPUSH+LRANGE  | 13.14K/s       | 10.06K/s           |
-
-The full benchmark table is available later in [Benchmark](#benchmark-redis-vs-resplite).
+In the [2.1.0 vs 3.0.0 benchmarks](#version-benchmarks), a full in-memory scan of 50,000 keys in pages of 10 took 58 ms, down from 401 ms. Over TCP, `SET+GET` throughput rose 5.8% and `INCR` throughput fell 2.4%.
 
 ## Install
 
@@ -42,6 +38,39 @@ npm install resplite
 ```
 
 Requires Node.js 22.18+ or Bun. RESPLite uses the runtime's built-in `node:sqlite` module, so there is no native dependency to compile. On Node.js 22 the module still prints an `ExperimentalWarning` on first use.
+
+## Upgrading from 2.x
+
+Stop the 2.x server cleanly and back up the SQLite database. Run `npm install resplite@3.0.0` in your application, then restart with the same `db` path. You can reuse the existing database without exporting it or running the Redis importer. Check `resplite_version` in `INFO server` after startup.
+
+### Embedded counters
+
+If you use `createEngine()` from `resplite/embed`, **five methods now return `number | bigint`**. In 2.x, `incr`, `decr`, `incrby`, `decrby`, and `hincrby` always returned `number`. In 3.0.0 they return `bigint` for results outside JavaScript's safe integer range and `number` otherwise.
+
+Let TypeScript infer the result or change explicit `number` annotations to `number | bigint`. Use `BigInt(result)` for exact integer arithmetic and `result.toString()` to serialize a decimal string in JSON. Pass large increments as decimal strings so JavaScript preserves every digit.
+
+```javascript
+import { createEngine, openDb } from 'resplite/embed';
+
+const db = openDb(':memory:');
+try {
+  const engine = createEngine({ db });
+  engine.set('count', '9007199254740991');
+  const count = engine.incr('count'); // 9007199254740992n
+  console.log(JSON.stringify({ count: count.toString() })); // {"count":"9007199254740992"}
+} finally {
+  db.close();
+}
+```
+
+If you connect over TCP, check how your client decodes large integer replies. A client that decodes integers as a JavaScript `number` can round the result. `GET` and `HGET` return the current value as exact decimal text.
+
+### Behavior to check before switching traffic
+
+- **Integer inputs.** Use signed 64-bit decimal integers. Integer counter commands reject values such as `1.5`, `12abc`, `+1`, and `01`. Overflow leaves the stored value unchanged.
+- **Scan cursors.** Restart any unfinished 2.x `SCAN` at `0`. The cursor now identifies the last row visited. Treat it as opaque and pass it back unchanged until it reaches `0`. Key order can change.
+- **Expiration.** `DEL` and `UNLINK` exclude expired keys from their counts. `PERSIST` returns `0` for a key without a TTL. A hash with no live fields counts as absent for `EXISTS`, `TYPE`, `SET NX`, `DBSIZE`, and `SCAN`. Check critical counters and TTLs against your source of truth if 2.x may have rounded a value or dropped an expiration.
+- **Interrupted Redis imports.** A 2.x checkpoint could skip part of a page or replay list entries. Compare keys and list contents with the source even if a resumed run reported `completed`. If you cannot confirm completeness, [import from Redis](#migration-from-redis) into a fresh database with a new `runId` and verify it before cutover.
 
 ## AI Skill
 
@@ -351,11 +380,11 @@ console.log(`verified ${result.sampled} keys — mismatches: ${result.mismatches
 await m.close();
 ```
 
-**Bulk: Automatic resume (default)**  
-`resume` defaults to `true`. It doesn't matter whether it's the first run or a resume: the same script works for both starting and continuing. The first run starts from cursor 0; if the process is interrupted (Ctrl+C, crash, etc.), running the script again continues from the last checkpoint. You don't need to pass `resume: false` on the first run or change anything to resume.
+**Resuming a bulk import**
 
-**Graceful shutdown**  
-On SIGINT (Ctrl+C) or SIGTERM, the bulk importer checkpoints progress, sets the run status to `aborted`, closes the SQLite database cleanly (so WAL is checkpointed and the file is not left open), then exits. You can safely interrupt a long-running bulk and resume later.
+With `resume: true` (the default), rerun the script with the same Redis source, SQLite destination, and `runId`. Starting in 3.0.0, the importer saves the cursor and counters together after it processes a full Redis `SCAN` page. An `onProgress` callback can report work beyond the last saved page.
+
+On `SIGINT` or `SIGTERM`, the importer marks the run `aborted`, closes its SQLite connection, and rejects `m.bulk()` with code `BULK_ABORTED`. The next run replays the interrupted page. Each list import replaces the contents and TTL in one transaction, so replaying a page cannot append the same items twice.
 
 The JS API can run the dirty-key tracker in-process via `m.startDirtyTracker()` / `m.stopDirtyTracker()`, so the full flow stays inside a single script.
 
@@ -623,9 +652,13 @@ RESPLite runs one command at a time, so `FT.SEARCH` is bounded to keep a broad q
 ### Introspection and admin
 
 ```javascript
-// Scan keys (cursor-based)
-const scanResult = await client.scan(0);
-console.log(scanResult);  // → { cursor: 0, keys: [...] }
+// Follow the cursor through every page (node-redis 4.x).
+let cursor = 0;
+do {
+  const page = await client.scan(cursor);
+  console.log(page.keys);
+  cursor = page.cursor;
+} while (cursor !== 0);
 
 // Key type
 console.log(await client.type('user:1'));  // → "hash"
@@ -780,13 +813,115 @@ Pipelined commands (for example, concurrent calls from the `redis` client in the
 
 A batch holds the database write lock until it commits. If several processes write to the same `.db` file, they wait for each other's batches.
 
+## Version benchmarks
+
+### TCP throughput
+
+We ran both versions on Node.js 22.23.2 with `--resplite-only`. Each run used a separate RESPLite process, a file-backed SQLite database, the `default` PRAGMA template, and the default application cache.
+
+The table shows median **iterations per second** across three runs of 3,000 iterations per workload. Higher is better. One `SET+GET` iteration includes both commands. Small differences can vary between runs.
+
+| Workload | 2.1.0 | 3.0.0 | Change |
+|---|---:|---:|---:|
+| `SET+GET` | 11,480 | 12,150 | +5.8% |
+| `GET (hot)` | 38,480 | 39,480 | +2.6% |
+| `INCR` | 20,660 | 20,160 | -2.4% |
+| `HGET (uncached)` | 28,480 | 29,120 | +2.2% |
+| `SET+DEL` | 8,880 | 8,960 | +0.9% |
+| `HINCRBY` | 21,050 | 20,380 | -3.2% |
+| `HSCAN(20/1000)` | 13,020 | 12,460 | -4.3% |
+
+<details>
+<summary>All 56 TCP workloads</summary>
+
+| Workload | 2.1.0 | 3.0.0 | Change |
+|---|---:|---:|---:|
+| `PING` | 20,900 | 20,970 | +0.3% |
+| `SET+GET` | 11,480 | 12,150 | +5.8% |
+| `GET (hot)` | 38,480 | 39,480 | +2.6% |
+| `MSET+MGET(10)` | 7,560 | 7,680 | +1.6% |
+| `INCR` | 20,660 | 20,160 | -2.4% |
+| `HSET+HGET` | 11,430 | 11,650 | +1.9% |
+| `HGET (uncached)` | 28,480 | 29,120 | +2.2% |
+| `HGET (hot)` | 33,690 | 34,300 | +1.8% |
+| `HMGET(10) (hot)` | 27,450 | 27,270 | -0.7% |
+| `HGETALL(50)` | 19,640 | 19,510 | -0.7% |
+| `HLEN(50) (uncached)` | 29,110 | 30,050 | +3.2% |
+| `HLEN(50) (hot)` | 37,370 | 37,020 | -0.9% |
+| `SMEMBERS(50) (hot)` | 24,150 | 24,920 | +3.2% |
+| `SISMEMBER(50) (hot)` | 35,550 | 35,890 | +1.0% |
+| `LRANGE(20/50) (hot)` | 28,600 | 28,750 | +0.5% |
+| `LINDEX(50) (hot)` | 35,410 | 35,800 | +1.1% |
+| `ZRANGE(20/100) (hot)` | 28,890 | 29,110 | +0.8% |
+| `ZSCORE(100) (hot)` | 35,610 | 35,750 | +0.4% |
+| `SADD+SMEMBERS` | 17,910 | 18,260 | +2.0% |
+| `LPUSH+LRANGE` | 14,720 | 14,820 | +0.7% |
+| `LREM` | 6,330 | 6,240 | -1.4% |
+| `ZADD+ZRANGE` | 16,170 | 15,970 | -1.2% |
+| `ZADD+ZREVRANGE` | 17,020 | 16,440 | -3.4% |
+| `ZRANK+ZREVRANK` | 12,240 | 12,130 | -0.9% |
+| `ZREVRANGEBYSCORE` | 18,110 | 17,700 | -2.3% |
+| `SET+DEL` | 8,880 | 8,960 | +0.9% |
+| `STRLEN` | 39,600 | 38,000 | -4.0% |
+| `HKEYS(50)` | 23,160 | 24,020 | +3.7% |
+| `HVALS(50)` | 23,740 | 23,900 | +0.7% |
+| `LSET` | 21,580 | 21,370 | -1.0% |
+| `LTRIM` | 4,470 | 4,320 | -3.4% |
+| `RENAME` | 8,610 | 7,850 | -8.8% |
+| `ZCOUNT` | 27,660 | 27,460 | -0.7% |
+| `ZCARD(100)` | 29,210 | 28,500 | -2.4% |
+| `ZINCRBY` | 20,100 | 19,280 | -4.1% |
+| `ZREMRANGEBYRANK (pure)` | 6,820 | 6,710 | -1.6% |
+| `ZREMRANGEBYSCORE (pure)` | 7,740 | 7,650 | -1.2% |
+| `ZREMRANGEBYRANK (churn)` | 2,040 | 2,030 | -0.5% |
+| `ZREMRANGEBYSCORE (churn)` | 1,870 | 1,990 | +6.4% |
+| `SPOP` | 16,180 | 15,330 | -5.3% |
+| `SRANDMEMBER` | 19,920 | 21,910 | +10.0% |
+| `HINCRBY` | 21,050 | 20,380 | -3.2% |
+| `FT.SEARCH` | 8,900 | 8,550 | -3.9% |
+| `HSETNX (insert+reset)` | 7,660 | 7,580 | -1.0% |
+| `HSETNX (no-op)` | 26,850 | 26,280 | -2.1% |
+| `HMSET(10)` | 14,220 | 14,130 | -0.6% |
+| `HINCRBYFLOAT` | 19,800 | 19,280 | -2.6% |
+| `HSTRLEN` | 28,470 | 27,820 | -2.3% |
+| `HSCAN(20/1000)` | 13,020 | 12,460 | -4.3% |
+| `HRANDFIELD(10) WITHVALUES` | 24,030 | 24,450 | +1.7% |
+| `HPEXPIRE` | 20,460 | 20,640 | +0.9% |
+| `HEXPIREAT` | 20,690 | 21,090 | +1.9% |
+| `HPEXPIREAT` | 20,820 | 20,940 | +0.6% |
+| `HPTTL` | 26,130 | 26,290 | +0.6% |
+| `HEXPIRETIME` | 26,280 | 25,610 | -2.5% |
+| `HPEXPIRETIME` | 25,890 | 25,140 | -2.9% |
+
+</details>
+
+To repeat the TCP comparison, run both commands three times in each version's source checkout and take the median for each row.
+
+```bash
+npm run benchmark -- --resplite-only --template default --iterations 3000 --resplite-port 35921
+npm run benchmark:hash -- --resplite-only --iterations 3000 --resplite-port 35921
+```
+
+### In-memory engine and RESP parser
+
+We measured the engine and parser separately with a local script outside the repository. These timings exclude sockets and disk I/O. The engine used SQLite `:memory:` with the application cache enabled. Each workload ran once to warm up, followed by seven samples for writes, five for key and hash traversals, and fifteen for parsing. The table shows **median milliseconds per workload**. Lower is better.
+
+| Workload | 2.1.0 (ms) | 3.0.0 (ms) |
+|---|---:|---:|
+| 10,000 `SET` calls on one key | 48.283 | 35.200 |
+| 10,000 `INCR` calls on one key | 38.803 | 40.626 |
+| Full `SCAN`, 50,000 keys, 10 per page | 400.887 | 57.978 |
+| Full `SCAN`, 50,000 keys, 256 per page | 27.441 | 16.060 |
+| `KEYS *`, 50,000 keys | 95.212 | 17.615 |
+| Full `HSCAN`, 20,001 fields, 10 per page | 346.465 | 22.471 |
+| Parse a `SET` with a 4 MiB value in one buffer | 0.237 | 0.070 |
+| Parse the same command in 64 KiB chunks | 2.620 | 0.352 |
+
+The TCP `HSCAN(20/1000)` workload requests the first 20 fields repeatedly. The in-memory test follows the cursor through an unchanged hash. That sequential access lets 3.0.0 resume from the previous field, cutting the full traversal from 346 ms to 22 ms. Interleaving scans or modifying the database can prevent that optimization.
+
 ## Benchmark (Redis vs RESPLite)
 
-The comparison below runs Redis natively on the same host as RESPLite. Redis in Docker adds network overhead and widens RESPLite's lead, so compare against the setup you deploy. The benchmark starts each RESPLite PRAGMA template in an isolated process on the host.
-
-**Example results (native Redis 8.4 vs all RESPLite PRAGMA templates on Node.js 22, 10k iterations per suite):**
-
-Throughput is measured in complete suite iterations per second, so a row such as `SET+GET` represents one `SET`/`GET` pair per iteration rather than two separately counted commands.
+**These results predate 3.0.0.** This run compared native Redis 8.4 with four RESPLite PRAGMA templates on the same host using Node.js 22 and 10,000 iterations per suite. Each template ran in its own process. The figures below show complete suite iterations per second. For the effect of upgrading, see the [version benchmarks](#version-benchmarks).
 
 | Suite | Redis (native) | default | performance | safety | minimal |
 |---|---:|---:|---:|---:|---:|
@@ -902,7 +1037,7 @@ Redis must be listening on port 6379 unless `--redis-port` is provided. To measu
 
 ## Compatibility matrix
 
-### Supported (v1)
+### Supported commands
 
 | Category | Commands |
 |---|---|
@@ -922,13 +1057,13 @@ Redis must be listening on port 6379 unless `--redis-port` is provided. To measu
 
 RESPlite has one logical database, so `FLUSHDB` and `FLUSHALL` have the same effect. Both accept `SYNC` and `ASYNC` for client compatibility, but SQLite completes either form synchronously. A flush removes the keyspace and all `FT.*` indices, documents, and suggestions; internal migration bookkeeping is preserved.
 
-`DBSIZE` and the `keys` figure of `INFO keyspace` read an in-memory key counter kept in step with every write, including expiry, renames, flushes and migration imports; rolled-back writes are undone. Expired keys and hashes whose fields have all expired are not counted, as before; only those still waiting for lazy or active expiry are counted at read time, so the cost follows the expiry backlog rather than the database size. On a clean shutdown the server saves its counters to the database, and the next start reads them instead of counting. After a crash, a kill, or a process that opened the database without RESPlite's server (such as a migration script), there is no saved snapshot and the server counts every key and index once at startup (about 40 ms per million keys and million documents on a warm cache). While running, counters are counted again on the next read after another process commits to the same database.
+`DBSIZE` and the `keys` figure of `INFO keyspace` read an in-memory key counter kept in step with every write, including expiry, renames, flushes and migration imports; rolled-back writes are undone. At read time, RESPLite subtracts expired keys and hashes with no live fields that still await cleanup. The cost depends on the expiry backlog. On a clean shutdown the server saves its counters to the database, and the next start reads them instead of counting. After a crash, a kill, or a process that opened the database without RESPlite's server (such as a migration script), there is no saved snapshot and the server counts every key and index once at startup (about 40 ms per million keys and million documents on a warm cache). While running, counters are counted again on the next read after another process commits to the same database.
 
 `HMSET` is retained as a legacy compatibility alias and returns `OK`; new applications should use multi-field `HSET`. Hash field expiration follows Redis 7.4 semantics: `HSET` clears the affected field TTL, while `HINCRBY` and `HINCRBYFLOAT` preserve it.
 
 `SET` follows the Redis 7 option set: `[NX | XX] [GET] [EX seconds | PX milliseconds | EXAT unix-time-seconds | PXAT unix-time-milliseconds | KEEPTTL]`, in any order and case-insensitive. A skipped write replies nil, `GET` replies with the previous value, and `KEEPTTL` preserves the existing expiration while every other form clears it. `SETNX` is retained as the legacy alias of `SET key value NX`. Like Redis, `SET`, `SETEX` and `MSET` replace a key of any type, while reads and numeric mutations (`GET`, `INCR`, `HGET`, ...) still report `WRONGTYPE` on a mismatched key.
 
-### Not supported (v1)
+### Unsupported features
 
 - Streams (XADD, XRANGE, etc.)
 - Full Redis Lua 5.1 compatibility (optional scripting is available through Fengari (Lua 5.3) or Wasmoon (Lua 5.4))
@@ -954,3 +1089,4 @@ RESPLite is written in TypeScript. `npm run build` compiles `src/` to `dist/`, w
 | `npm run test:stress` | Stress tests |
 | `npm run test:bun` | All tests under Bun |
 | `npm run benchmark` | Comparative benchmark Redis vs RESPLite |
+| `npm run benchmark:hash` | Hash command benchmarks |
