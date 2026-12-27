@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createTestServer } from '../helpers/server.js';
 import { sendCommand, argv } from '../helpers/client.js';
 import { tryParseValue } from '../../src/resp/parser.ts';
+import { handleKeys } from '../../src/commands/keys.ts';
 
 describe('KEYS integration', () => {
   let s;
@@ -38,6 +39,26 @@ describe('KEYS integration', () => {
     const parsed = tryParseValue(reply, 0);
     const values = parsed.value.map((v) => v.toString('utf8')).sort();
     assert.deepEqual(values, ['q:b2']);
+  });
+
+  it('KEYS matches bytes, character classes and line breaks', () => {
+    const { engine } = s;
+    const keys = (pattern) => handleKeys(engine, [Buffer.from(pattern, 'latin1')]).map((key) => key.toString('latin1')).sort();
+    for (const key of ['g:a', 'g:b', 'g:-', 'g:\n', 'g:\xff', 'g:\xfe']) engine.set(Buffer.from(key, 'latin1'), 'v');
+
+    assert.deepEqual(keys('g:[ab]'), ['g:a', 'g:b']);
+    assert.deepEqual(keys('g:[^ab]'), ['g:\n', 'g:-', 'g:\xfe', 'g:\xff']);
+    assert.deepEqual(keys('g:[b-a]'), ['g:a', 'g:b']);
+    assert.deepEqual(keys('g:\xff'), ['g:\xff']);
+    assert.deepEqual(keys('g:?'), ['g:\n', 'g:-', 'g:a', 'g:b', 'g:\xfe', 'g:\xff']);
+    assert.deepEqual(keys('g:[ab'), []);
+  });
+
+  it('KEYS with many wildcards does not backtrack exponentially', () => {
+    s.engine.set('a'.repeat(200), 'v');
+    const start = performance.now();
+    assert.deepEqual(handleKeys(s.engine, [Buffer.from('*a'.repeat(12) + '*b')]), []);
+    assert.ok(performance.now() - start < 1_000);
   });
 
   it('KEYS wrong number of arguments returns error', async () => {
