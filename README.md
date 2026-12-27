@@ -21,6 +21,10 @@ A local RESPLite process can have lower latency than Redis in Docker on the same
 
 If you run a large Redis instance without replicas, see [Migration from Redis](#migration-from-redis) for a walkthrough of the bulk import, dirty-key tracking, and cutover to SQLite.
 
+## What's new in 3.1.2
+
+- **`HSCAN`.** `MATCH` works on hashes with very long field names. A 20 KB field used to fail with `Maximum call stack size exceeded`. As in `SCAN` and `KEYS`, a pattern with an unclosed `[` now matches nothing; write `\[` to match a literal bracket.
+
 ## What's new in 3.1.1
 
 - **Migration.** 3.1.0 could not import a key with an empty name or a hash with an empty field name. If your Redis data has either and you migrated it with 3.1.0, import it again into a new database.
