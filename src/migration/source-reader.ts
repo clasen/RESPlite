@@ -5,6 +5,7 @@
  * decode replies as UTF-8, so they only serve clients without `sendCommand`.
  */
 
+import { asValue } from '../util/buffers.ts';
 import { migrationConfig } from './config.ts';
 import type { MigrationRedisClient } from './redis-client.ts';
 
@@ -23,7 +24,7 @@ export interface SourceZsetEntry {
 const withoutFieldTtl = new WeakSet<MigrationRedisClient>();
 
 function toBuffer(value: unknown): Buffer {
-  return Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'utf8');
+  return asValue(Buffer.isBuffer(value) ? value : String(value));
 }
 
 /** Text keys stay strings, as MigrationRedisClient documents; only binary names need a Buffer. */

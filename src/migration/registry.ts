@@ -3,6 +3,7 @@
  * Run metadata, dirty key tracking, and error logging.
  */
 
+import { asKey } from '../util/buffers.ts';
 import type Database from '../storage/sqlite/driver.ts';
 
 const RUN_STATUS = {
@@ -63,11 +64,6 @@ export interface BulkProgressUpdate {
 
 /** Count of dirty keys per state for a run. */
 export type DirtyCounts = Record<DirtyKeyState, number>;
-
-function asBlob(key: Buffer | string): Buffer {
-  if (Buffer.isBuffer(key)) return key;
-  return Buffer.from(String(key), 'utf8');
-}
 
 /**
  * Create a new migration run. Idempotent: if run_id exists, return it.
@@ -137,7 +133,7 @@ export function updateBulkProgress(db: Database, runId: string, updates: BulkPro
  * @param event - e.g. "set", "hset", "del", "expired"
  */
 export function upsertDirtyKey(db: Database, runId: string, key: Buffer | string, event: string): void {
-  const keyBlob = asBlob(key);
+  const keyBlob = asKey(key);
   const now = Date.now();
   const isDelete = event === 'del' || event === 'unlink' || event === 'expired';
   const state = isDelete ? 'deleted' : 'dirty';
@@ -224,7 +220,7 @@ export function logError(
   key: Buffer | string | null = null
 ): void {
   const now = Date.now();
-  const keyBlob = key != null ? asBlob(key) : null;
+  const keyBlob = key != null ? asKey(key) : null;
   db.prepare('INSERT INTO migration_errors (run_id, at, key, stage, message) VALUES (?, ?, ?, ?, ?)')
     .run(runId, now, keyBlob, stage, message);
 }

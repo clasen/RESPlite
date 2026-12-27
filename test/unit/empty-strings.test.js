@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createEngine } from '../../src/engine/engine.ts';
 import { createExpirationSweeper } from '../../src/engine/expiration.ts';
 import { openDb } from '../../src/storage/sqlite/db.ts';
+import { getDirtyBatch, upsertDirtyKey } from '../../src/migration/registry.ts';
 
 describe('Empty strings read from SQLite can be written back', () => {
   let db;
@@ -27,13 +28,18 @@ describe('Empty strings read from SQLite can be written back', () => {
     engine.hset('hash', empty(), empty());
     engine.sadd('set', empty());
     engine.rpush('list', empty());
+    engine.lpush('list', empty(), 'a');
+    engine.lset('list', 0, empty());
     engine.zadd('zset', [1, empty()]);
+    upsertDirtyKey(db, 'run', empty(), 'set');
 
     assert.equal(engine.get('').toString(), '');
     assert.equal(engine.hget('hash', '').toString(), '');
     assert.deepEqual(engine.smembers('set').map(String), ['']);
-    assert.deepEqual(engine.lrange('list', 0, -1).map(String), ['']);
+    assert.deepEqual(engine.lrange('list', 0, -1).map(String), ['', '', '']);
+    assert.equal(engine.lrem('list', 0, empty()), 3);
     assert.deepEqual(engine.zrange('zset', 0, -1).map(String), ['']);
+    assert.deepEqual(getDirtyBatch(db, 'run', 'dirty', 1).map(({ key }) => String(key)), ['']);
     assert.equal(db.prepare('SELECT COUNT(*) FROM redis_keys WHERE key IS NULL').pluck().get(), 0);
   });
 

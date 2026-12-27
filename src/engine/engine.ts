@@ -640,7 +640,7 @@ export function createEngine(opts: EngineOptions) {
     hset(key: KeyInput, ...pairs: KeyInput[]) {
       const k = asKey(key);
       const existingMeta = getKeyMeta(k);
-      const keyValuePairs = pairs.map((p) => (Buffer.isBuffer(p) ? p : asValue(p)));
+      const keyValuePairs = pairs.map((p) => asValue(p));
       const added = keyValuePairs.length === 2
         ? hashes.set(k, keyValuePairs[0], keyValuePairs[1], { existingMeta })
         : hashes.setMultiple(k, keyValuePairs, { existingMeta });
@@ -899,7 +899,7 @@ export function createEngine(opts: EngineOptions) {
     sadd(key: KeyInput, ...members: KeyInput[]) {
       const k = asKey(key);
       getKeyMeta(key);
-      const buf = members.map((m) => (Buffer.isBuffer(m) ? m : asKey(m)));
+      const buf = members.map((m) => asKey(m));
       const added = sets.add(k, buf);
       invalidateCachedKey(k);
       return added;
@@ -985,7 +985,7 @@ export function createEngine(opts: EngineOptions) {
     lpush(key: KeyInput, ...values: KeyInput[]) {
       const k = asKey(key);
       getKeyMeta(key);
-      const buf = values.map((v) => (Buffer.isBuffer(v) ? v : asValue(v)));
+      const buf = values.map((v) => asValue(v));
       const n = lists.lpush(k, buf);
       invalidateCachedKey(k);
       if (this._blockingManager) this._blockingManager.wakeup(k);
@@ -995,7 +995,7 @@ export function createEngine(opts: EngineOptions) {
     rpush(key: KeyInput, ...values: KeyInput[]) {
       const k = asKey(key);
       getKeyMeta(key);
-      const buf = values.map((v) => (Buffer.isBuffer(v) ? v : asValue(v)));
+      const buf = values.map((v) => asValue(v));
       const n = lists.rpush(k, buf);
       invalidateCachedKey(k);
       if (this._blockingManager) this._blockingManager.wakeup(k);
@@ -1086,7 +1086,7 @@ export function createEngine(opts: EngineOptions) {
       expectList(meta);
       const c = parseInt(Buffer.isBuffer(count) ? count.toString() : String(count), 10);
       if (Number.isNaN(c)) throw new Error('ERR value is not an integer or out of range');
-      const elem = Buffer.isBuffer(element) ? element : asValue(element);
+      const elem = asValue(element);
       const removed = lists.lrem(k, c, elem);
       invalidateCachedKey(k);
       return removed;
@@ -1098,7 +1098,7 @@ export function createEngine(opts: EngineOptions) {
       const meta = getKeyMeta(key);
       if (!meta) throw new Error('ERR no such key');
       expectList(meta);
-      const val = Buffer.isBuffer(value) ? value : asValue(value);
+      const val = asValue(value);
       lists.lset(k, i, val);
       invalidateCachedKey(k);
     },
@@ -1123,7 +1123,7 @@ export function createEngine(opts: EngineOptions) {
         const memberRaw = scoreMemberPairs[i + 1];
         const score = parseFloat(Buffer.isBuffer(scoreRaw) ? scoreRaw.toString() : String(scoreRaw));
         if (Number.isNaN(score)) throw new Error('ERR value is not a valid float');
-        const member = Buffer.isBuffer(memberRaw) ? memberRaw : asKey(memberRaw);
+        const member = asKey(memberRaw);
         pairs.push({ score, member });
       }
       const added = zsets.add(k, pairs);
