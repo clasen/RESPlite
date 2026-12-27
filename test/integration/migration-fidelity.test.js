@@ -72,6 +72,27 @@ describe('Migration fidelity', () => {
     assert.deepEqual(await verify(), { sampled: 6, matched: 6, mismatches: [] });
   });
 
+  it('copies empty key names, fields and members', async () => {
+    const { engine } = source;
+    engine.set('', 'v');
+    engine.hset('hash', '', 'v', 'f', '');
+    engine.sadd('set', '');
+    engine.zadd('zset', ['1', '']);
+
+    const run = await bulk();
+    assert.equal(run.migrated_keys, 4);
+    assert.equal(run.error_keys, 0);
+    assert.equal(destination.get('').toString(), 'v');
+    assert.deepEqual(destination.hgetall('hash').map(String), ['', 'v', 'f', '']);
+    assert.deepEqual((await verify()).mismatches, []);
+
+    engine.set('', 'changed');
+    engine.hdel('hash', ['f']);
+    await applyDirty('', 'hash');
+    assert.equal(destination.get('').toString(), 'changed');
+    assert.deepEqual(destination.hgetall('hash').map(String), ['', 'v']);
+  });
+
   it('copies key and field expirations', async () => {
     const { engine } = source;
     const now = Date.now();

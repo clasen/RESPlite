@@ -17,6 +17,26 @@ describe('Empty strings read from SQLite can be written back', () => {
 
   afterEach(() => db.close());
 
+  it('stores an empty Buffer whose memory was exposed, as sending it through a socket does', () => {
+    const empty = () => {
+      const value = Buffer.alloc(0);
+      assert.equal(value.buffer.byteLength, 0);
+      return value;
+    };
+    engine.set(empty(), empty());
+    engine.hset('hash', empty(), empty());
+    engine.sadd('set', empty());
+    engine.rpush('list', empty());
+    engine.zadd('zset', [1, empty()]);
+
+    assert.equal(engine.get('').toString(), '');
+    assert.equal(engine.hget('hash', '').toString(), '');
+    assert.deepEqual(engine.smembers('set').map(String), ['']);
+    assert.deepEqual(engine.lrange('list', 0, -1).map(String), ['']);
+    assert.deepEqual(engine.zrange('zset', 0, -1).map(String), ['']);
+    assert.equal(db.prepare('SELECT COUNT(*) FROM redis_keys WHERE key IS NULL').pluck().get(), 0);
+  });
+
   it('RENAME keeps empty values, fields and members of every type', () => {
     engine.set('string', '');
     engine.hset('hash', '', 'v', 'f', '');

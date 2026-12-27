@@ -16,9 +16,22 @@ export type SqlValue = null | number | bigint | string | Buffer;
 export type Row = Record<string, any>;
 export type { SQLInputValue };
 
+/**
+ * node:sqlite binds an empty view without backing memory as NULL, which any empty Buffer
+ * becomes once its `buffer` is read, as sockets do. A view into allocated memory never does.
+ */
+const EMPTY_BLOB = Buffer.alloc(1).subarray(1);
+
+function bindable(params: SQLInputValue[]): SQLInputValue[] {
+  for (let i = 0; i < params.length; i++) {
+    const param = params[i];
+    if (typeof param === 'object' && param?.byteLength === 0) params[i] = EMPTY_BLOB;
+  }
+  return params;
+}
+
 function toBuffer(value: unknown): SqlValue {
   if (!(value instanceof Uint8Array) || Buffer.isBuffer(value)) return value as SqlValue;
-  // node:sqlite returns empty BLOBs without backing memory and would bind them back as NULL.
   if (value.byteLength === 0) return Buffer.alloc(0);
   return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
 }
@@ -70,22 +83,22 @@ export class Statement {
   }
 
   run(...params: SQLInputValue[]): StatementResultingChanges {
-    return this.#stmt.run(...params);
+    return this.#stmt.run(...bindable(params));
   }
 
   /** Row object, value array (raw) or first column (pluck); undefined when no row matches. */
   get(...params: SQLInputValue[]): any {
-    const values = this.#stmt.get(...params) as unknown[] | undefined;
+    const values = this.#stmt.get(...bindable(params)) as unknown[] | undefined;
     return values === undefined ? undefined : this.#toRow(values);
   }
 
   /** Rows one at a time; breaking out of the loop resets the statement. */
   *iterate(...params: SQLInputValue[]): Generator<any, void, undefined> {
-    for (const values of this.#stmt.iterate(...params)) yield this.#toRow(values as unknown as unknown[]);
+    for (const values of this.#stmt.iterate(...bindable(params))) yield this.#toRow(values as unknown as unknown[]);
   }
 
   all(...params: SQLInputValue[]): any[] {
-    const rows = this.#stmt.all(...params) as unknown[];
+    const rows = this.#stmt.all(...bindable(params)) as unknown[];
     for (let i = 0; i < rows.length; i++) rows[i] = this.#toRow(rows[i] as unknown[]);
     return rows;
   }
