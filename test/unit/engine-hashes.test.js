@@ -75,6 +75,19 @@ describe('Engine hashes', () => {
     assert.equal(engine.hstrlen('float', 'missing'), 0);
   });
 
+  it('HSCAN matches long and binary fields', () => {
+    const long = 'x'.repeat(20_000);
+    const binary = Buffer.from([0xff, 0x0a, 0x00]);
+    engine.hset('long', long, '1', binary, '2');
+    const fields = (match) => engine.hscan('long', 0, { match, noValues: true }).values;
+
+    assert.deepEqual(fields('*').length, 2);
+    assert.deepEqual(fields('x*x').map(String), [long]);
+    assert.deepEqual(fields(Buffer.from([0xff, 0x3f, 0x00])), [binary]);
+    assert.deepEqual(fields('[^x]*'), [binary]);
+    assert.deepEqual(fields('*y'), []);
+  });
+
   it('HSCAN filters and paginates fields', () => {
     engine.hset('scan', 'user:3', 'c', 'other', 'x', 'user:1', 'a', 'user:2', 'b');
     const first = engine.hscan('scan', 0, { match: Buffer.from('user:*'), count: 2 });

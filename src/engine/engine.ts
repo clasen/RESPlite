@@ -13,7 +13,6 @@ import { createUsageStorage } from '../storage/sqlite/usage.ts';
 import { clearSearchData, loadSearchCounts, resolveSearchLimits } from '../storage/sqlite/search.ts';
 import { createBlockingManager } from '../blocking/manager.ts';
 import { runInTransaction } from '../storage/sqlite/tx.ts';
-import { matchPattern } from '../util/patterns.ts';
 import { compilePubSubPattern } from '../pubsub/match.ts';
 import { assertPopCount, expectString, expectHash, expectSet, expectList, expectZset, typeName } from './validate.ts';
 import { addInteger64, parseInteger, parseInteger64, numberIfSafe } from '../util/integers.ts';
@@ -718,9 +717,10 @@ export function createEngine(opts: EngineOptions) {
       if (!meta) return { cursor: 0, values: [] };
 
       const flat = hashes.scan(k, count, offset);
+      const matches = options.match == null ? null : compilePubSubPattern(asKey(options.match));
       const values: Buffer[] = [];
       for (let i = 0; i < flat.length; i += 2) {
-        if (options.match == null || matchPattern(flat[i], options.match)) {
+        if (!matches || matches(flat[i])) {
           values.push(flat[i]);
           if (!options.noValues) values.push(flat[i + 1]);
         }
