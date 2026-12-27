@@ -21,6 +21,19 @@ A local RESPLite process can have lower latency than Redis in Docker on the same
 
 If you run a large Redis instance without replicas, see [Migration from Redis](#migration-from-redis) for a walkthrough of the bulk import, dirty-key tracking, and cutover to SQLite.
 
+## What's new in 3.1.0
+
+You can reuse a 3.0 database as it is. **If you migrated binary data or hashes with field expirations from Redis using an earlier version, import them again:** the importer could corrupt binary values, skip keys with binary names, and drop field expirations, and `verify()` could miss it.
+
+- **Migration.** Keys and values are copied byte by byte, along with hash field expirations. `applyDirty()` replaces each changed key, so it drops removed elements and handles type changes. `verify()` compares bytes and field expirations.
+- **Stability.** A malformed RESP length closes that connection with an error; it used to exhaust the server's memory. The expiration sweeper retries later when another process holds the database, where it used to crash the server.
+- **Queues.** An item is no longer lost when a client blocked in `BLPOP` or `BRPOP` disconnects with commands still pending.
+- **Empty strings.** `RENAME`, `LREM`, `ZMPOP`, `ZREMRANGEBYRANK`, and field expiry handle empty values, fields, and members.
+- **Commands.** `SCAN` accepts `MATCH`, `COUNT`, and `TYPE`, and rejects invalid cursors and options. `LPOP`, `RPOP`, and `SPOP` remove nothing for a count of `0` and reject negative or invalid counts. Earlier versions could remove an element in those cases.
+- **Performance.** Rewriting a cached key is faster: with 50,000 keys in the cache and pipelines of 100 commands over TCP, repeated `SET` rose from 35,000 to 178,000 operations per second and `INCR` from 22,000 to 155,000, compared with 3.0.1 on the same host. `LREM`, `ZRANK`, `RENAME`, multi-key `DEL`, and single-member `SPOP` and `SRANDMEMBER` also do less work on large collections.
+
+If you pass your own client to `runBulkImport()`, `runApplyDirty()`, or `runVerify()`, its `sendCommand(args, { returnBuffers: true })` must return bulk strings as Buffers for binary data to survive. A key whose raw read fails is reported as an error.
+
 ## What's new in 3.0.0
 
 - Integer counters now support the full signed 64-bit range. If you call `createEngine()` directly, [update your counter handling](#upgrading-from-2x) for `number | bigint` results. RESP2 clients still receive integer replies.
@@ -41,7 +54,7 @@ Requires Node.js 22.18+ or Bun. RESPLite uses the runtime's built-in `node:sqlit
 
 ## Upgrading from 2.x
 
-Stop the 2.x server cleanly and back up the SQLite database. Run `npm install resplite@3.0.0` in your application, then restart with the same `db` path. You can reuse the existing database without exporting it or running the Redis importer. Check `resplite_version` in `INFO server` after startup.
+Stop the 2.x server cleanly and back up the SQLite database. Run `npm install resplite@3` in your application, then restart with the same `db` path. You can reuse the existing database without exporting it or running the Redis importer. Check `resplite_version` in `INFO server` after startup.
 
 ### Embedded counters
 
@@ -1058,6 +1071,8 @@ Redis must be listening on port 6379 unless `--redis-port` is provided. To measu
 RESPlite has one logical database, so `FLUSHDB` and `FLUSHALL` have the same effect. Both accept `SYNC` and `ASYNC` for client compatibility, but SQLite completes either form synchronously. A flush removes the keyspace and all `FT.*` indices, documents, and suggestions; internal migration bookkeeping is preserved.
 
 `DBSIZE` and the `keys` figure of `INFO keyspace` read an in-memory key counter kept in step with every write, including expiry, renames, flushes and migration imports; rolled-back writes are undone. At read time, RESPLite subtracts expired keys and hashes with no live fields that still await cleanup. The cost depends on the expiry backlog. On a clean shutdown the server saves its counters to the database, and the next start reads them instead of counting. After a crash, a kill, or a process that opened the database without RESPlite's server (such as a migration script), there is no saved snapshot and the server counts every key and index once at startup (about 40 ms per million keys and million documents on a warm cache). While running, counters are counted again on the next read after another process commits to the same database.
+
+`SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]` visits `COUNT` keys per call, 10 by default, and then applies the filters. A page can come back empty before the scan ends, so continue until the cursor is `0`.
 
 `HMSET` is retained as a legacy compatibility alias and returns `OK`; new applications should use multi-field `HSET`. Hash field expiration follows Redis 7.4 semantics: `HSET` clears the affected field TTL, while `HINCRBY` and `HINCRBYFLOAT` preserve it.
 
