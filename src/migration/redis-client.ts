@@ -10,14 +10,15 @@
 export type MigrationScanReply = { cursor: number; keys: string[] } | [cursor: string, keys: string[]];
 
 export interface MigrationRedisClient {
-  sendCommand(args: string[]): Promise<unknown>;
+  /** With `returnBuffers`, bulk strings must be returned as Buffers so binary data survives. */
+  sendCommand(args: (string | Buffer)[], options?: { returnBuffers?: boolean }): Promise<unknown>;
   dbSize(): Promise<number>;
   scan(cursor: number, options: { MATCH?: string; COUNT?: number }): Promise<MigrationScanReply>;
-  type(key: string): Promise<string>;
-  pTTL(key: string): Promise<number>;
-  get(key: string): Promise<string | null>;
-  hGetAll(key: string): Promise<Record<string, string>>;
-  sMembers(key: string): Promise<string[]>;
-  lRange(key: string, start: number, stop: number): Promise<string[]>;
-  zRangeWithScores(key: string, start: number, stop: number): Promise<Array<{ value: string; score: number }>>;
+  type(key: string | Buffer): Promise<string>;
+  pTTL(key: string | Buffer): Promise<number>;
+  get(key: string | Buffer): Promise<string | null>;
+  hGetAll(key: string | Buffer): Promise<Record<string, string>>;
+  sMembers(key: string | Buffer): Promise<string[]>;
+  lRange(key: string | Buffer, start: number, stop: number): Promise<string[]>;
+  zRangeWithScores(key: string | Buffer, start: number, stop: number): Promise<Array<{ value: string; score: number }>>;
 }

@@ -12,7 +12,7 @@ import {
   updateBulkProgress,
   upsertDirtyKey,
   getDirtyBatch,
-  markDirtyState,
+  settleDirtyKey,
   getDirtyCounts,
   logError,
   RUN_STATUS,
@@ -104,15 +104,27 @@ describe('migration registry', () => {
     assert.ok(['a', 'b'].includes(batch[0].key.toString('utf8')));
   });
 
-  it('markDirtyState updates state and run counters', () => {
+  it('settleDirtyKey closes the fetched key and updates run counters', () => {
     const db = openDb(tmpDbPath(), { pragmaTemplate: 'minimal' });
     createRun(db, 'run_7', 'redis://x:6379');
     upsertDirtyKey(db, 'run_7', 'k1', 'set');
-    markDirtyState(db, 'run_7', 'k1', 'applied');
+    settleDirtyKey(db, 'run_7', getDirtyBatch(db, 'run_7', 'dirty', 1)[0], 'applied');
     assert.equal(getRun(db, 'run_7').dirty_keys_applied, 1);
     upsertDirtyKey(db, 'run_7', 'k2', 'set');
-    markDirtyState(db, 'run_7', 'k2', 'deleted');
+    settleDirtyKey(db, 'run_7', getDirtyBatch(db, 'run_7', 'dirty', 1)[0], 'deleted');
     assert.equal(getRun(db, 'run_7').dirty_keys_deleted, 1);
+    assert.deepEqual(getDirtyCounts(db, 'run_7'), { dirty: 0, applied: 2, deleted: 0, skipped: 0, error: 0 });
+  });
+
+  it('settleDirtyKey leaves a key pending when it changed after being fetched', () => {
+    const db = openDb(tmpDbPath(), { pragmaTemplate: 'minimal' });
+    createRun(db, 'run_9', 'redis://x:6379');
+    upsertDirtyKey(db, 'run_9', 'k', 'set');
+    const [fetched] = getDirtyBatch(db, 'run_9', 'dirty', 1);
+    upsertDirtyKey(db, 'run_9', 'k', 'set');
+    settleDirtyKey(db, 'run_9', fetched, 'applied');
+    assert.equal(getDirtyCounts(db, 'run_9').dirty, 1);
+    assert.equal(getRun(db, 'run_9').dirty_keys_applied, 0);
   });
 
   it('logError inserts into migration_errors', () => {

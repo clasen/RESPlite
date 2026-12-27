@@ -9,10 +9,22 @@ import { createHashesStorage } from '../storage/sqlite/hashes.ts';
 import { createSetsStorage } from '../storage/sqlite/sets.ts';
 import { createListsStorage } from '../storage/sqlite/lists.ts';
 import { createZsetsStorage } from '../storage/sqlite/zsets.ts';
-import { KEY_TYPES } from '../storage/sqlite/schema.ts';
-import { asKey } from '../util/buffers.ts';
+import { typeName } from '../engine/validate.ts';
+import { migrationConfig } from './config.ts';
+import {
+  readSourceHash,
+  readSourceList,
+  readSourcePttl,
+  readSourceSet,
+  readSourceString,
+  readSourceType,
+  readSourceZset,
+  scanSourceKeys,
+} from './source-reader.ts';
 import type { ImportStorages } from './import-one.ts';
 import type { MigrationRedisClient } from './redis-client.ts';
+
+const VERIFY_SCAN_COUNT = 500;
 
 export interface VerifyOptions {
   /** PRAGMA preset. Default `'default'`. */
@@ -34,60 +46,68 @@ export interface VerifyResult {
   mismatches: VerifyMismatch[];
 }
 
-interface ZsetEntry {
-  member: string;
-  score: number;
+/** Comparable text of a binary value: one character per byte, so nothing is lost in decoding. */
+function text(value: Buffer): string {
+  return value.toString('latin1');
 }
 
-/**
- * Get key type and value from destination DB for comparison.
- */
-function getKeyFromDestination(
+function sameItems(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((item, i) => item === b[i]);
+}
+
+function sameTtl(source: number | null, destination: number | null): boolean {
+  if (source === null || destination === null) return source === destination;
+  return Math.abs(source - destination) <= migrationConfig.ttlToleranceMs;
+}
+
+/** @returns why the stored value differs from the source, or null when they match. */
+async function compareValue(
+  client: MigrationRedisClient,
   storages: ImportStorages,
-  keyBuf: Buffer
-): { type: string; value?: unknown; ttl?: number } | null {
-  const { keys, strings, hashes, sets, lists, zsets } = storages;
-  const meta = keys.get(keyBuf);
-  if (!meta) return null;
-
-  const typeNum = meta.type;
-  let type = 'unknown';
-  if (typeNum === KEY_TYPES.STRING) type = 'string';
-  else if (typeNum === KEY_TYPES.HASH) type = 'hash';
-  else if (typeNum === KEY_TYPES.SET) type = 'set';
-  else if (typeNum === KEY_TYPES.LIST) type = 'list';
-  else if (typeNum === KEY_TYPES.ZSET) type = 'zset';
-
-  let value: string | null | Record<string, string> | string[] | ZsetEntry[] | undefined;
-  if (typeNum === KEY_TYPES.STRING) {
-    const v = strings.get(keyBuf);
-    value = v ? v.toString('utf8') : null;
-  } else if (typeNum === KEY_TYPES.HASH) {
-    const flat = hashes.getAll(keyBuf);
-    const obj: Record<string, string> = {};
-    for (let i = 0; i < flat.length; i += 2) {
-      obj[flat[i].toString('utf8')] = flat[i + 1].toString('utf8');
+  key: Buffer,
+  type: string
+): Promise<string | null> {
+  const { strings, hashes, sets, lists, zsets } = storages;
+  if (type === 'string') {
+    const source = await readSourceString(client, key);
+    const stored = strings.get(key);
+    return source && stored && source.equals(stored) ? null : 'value mismatch (string)';
+  }
+  if (type === 'hash') {
+    const source = await readSourceHash(client, key);
+    const stored = new Map<string, Buffer>();
+    const flat = hashes.getAll(key);
+    for (let i = 0; i < flat.length; i += 2) stored.set(text(flat[i]), flat[i + 1]);
+    if (source.length !== stored.size || !source.every(({ field }) => stored.has(text(field)))) {
+      return 'hash field mismatch';
     }
-    value = obj;
-  } else if (typeNum === KEY_TYPES.SET) {
-    value = sets.members(keyBuf).map((b) => b.toString('utf8')).sort();
-  } else if (typeNum === KEY_TYPES.LIST) {
-    value = lists.lrange(keyBuf, 0, -1).map((b) => b.toString('utf8'));
-  } else if (typeNum === KEY_TYPES.ZSET) {
-    const flat = zsets.rangeByRank(keyBuf, 0, -1, { withScores: true });
-    value = [] as ZsetEntry[];
+    for (const { field, value, expiresAt } of source) {
+      if (!value.equals(stored.get(text(field))!)) return `hash field '${field}' value mismatch`;
+      const storedExpiry = hashes.getFieldExpireAt(key, field).value;
+      if (!sameTtl(expiresAt, storedExpiry < 0 ? null : storedExpiry)) return `hash field '${field}' TTL mismatch`;
+    }
+    return null;
+  }
+  if (type === 'set') {
+    const source = (await readSourceSet(client, key)).map(text).sort();
+    return sameItems(source, sets.members(key).map(text).sort()) ? null : 'set members mismatch';
+  }
+  if (type === 'list') {
+    const source = (await readSourceList(client, key)).map(text);
+    return sameItems(source, lists.lrange(key, 0, -1).map(text)) ? null : 'list elements mismatch';
+  }
+  if (type === 'zset') {
+    const source = new Map<string, number>();
+    for await (const entries of readSourceZset(client, key, VERIFY_SCAN_COUNT)) {
+      for (const { member, score } of entries) source.set(text(member), score);
+    }
+    const flat = zsets.rangeByRank(key, 0, -1, { withScores: true });
+    if (flat.length / 2 !== source.size) return 'zset cardinality mismatch';
     for (let i = 0; i < flat.length; i += 2) {
-      value.push({ member: flat[i].toString('utf8'), score: Number(flat[i + 1]) });
+      if (source.get(text(flat[i] as Buffer)) !== Number(flat[i + 1])) return 'zset member/score mismatch';
     }
   }
-
-  const now = Date.now();
-  const expiresAt = meta.expiresAt;
-  const ttl = expiresAt != null && expiresAt > now
-    ? (typeof expiresAt === 'bigint' ? Number((expiresAt - BigInt(now)) / 1000n) : Math.floor((expiresAt - now) / 1000))
-    : -1;
-
-  return { type, value, ttl };
+  return null;
 }
 
 /**
@@ -107,18 +127,17 @@ export async function runVerify(
   const sets = createSetsStorage(db, keys);
   const lists = createListsStorage(db, keys);
   const zsets = createZsetsStorage(db, keys);
-  const storages = { keys, strings, hashes, sets, lists, zsets };
+  const storages = { db, keys, strings, hashes, sets, lists, zsets };
 
-  const keyList: string[] = [];
+  const keyList: Buffer[] = [];
   let cursor = 0;
   const takeEvery = Math.max(1, Math.floor(100 / samplePct));
   let index = 0;
 
   do {
-    const result = await redisClient.scan(cursor, { COUNT: 500 });
-    const keysBatch = Array.isArray(result) ? result[1] : (result?.keys || []);
-    cursor = Array.isArray(result) ? parseInt(result[0], 10) : (result?.cursor ?? 0);
-    for (const k of keysBatch) {
+    const page = await scanSourceKeys(redisClient, cursor, VERIFY_SCAN_COUNT);
+    cursor = page.cursor;
+    for (const k of page.keys) {
       if (index++ % takeEvery === 0) keyList.push(k);
       if (keyList.length >= maxSample) break;
     }
@@ -128,86 +147,31 @@ export async function runVerify(
   let matched = 0;
   const mismatches: VerifyMismatch[] = [];
 
-  for (const keyName of keyList) {
-    const keyBuf = asKey(keyName);
-    const dest = getKeyFromDestination(storages, keyBuf);
+  for (const key of keyList) {
+    const keyName = key.toString('utf8');
     try {
-      const redisType = (await redisClient.type(keyName)).toLowerCase();
-      let redisTtl = await redisClient.pTTL(keyName);
-      if (redisTtl === -2) redisTtl = -1;
-      else if (redisTtl > 0) redisTtl = Math.floor(redisTtl / 1000);
-
-      if (!dest) {
+      const meta = keys.get(key);
+      const type = await readSourceType(redisClient, key);
+      const pttl = await readSourcePttl(redisClient, key);
+      if (!meta) {
         mismatches.push({ key: keyName, reason: 'missing in destination' });
         continue;
       }
-      if (dest.type !== redisType) {
-        mismatches.push({ key: keyName, reason: `type mismatch: Redis=${redisType} dest=${dest.type}` });
+      if (typeName(meta) !== type) {
+        mismatches.push({ key: keyName, reason: `type mismatch: Redis=${type} dest=${typeName(meta)}` });
         continue;
       }
-      if (dest.ttl !== undefined && redisTtl >= 0 && dest.ttl !== redisTtl) {
-        if (Math.abs(dest.ttl - redisTtl) > 1) {
-          mismatches.push({ key: keyName, reason: `TTL mismatch: Redis=${redisTtl}s dest=${dest.ttl}s` });
-          continue;
-        }
+      const now = Date.now();
+      const ttl = pttl < 0 ? null : pttl;
+      const storedTtl = meta.expiresAt == null ? null : Number(meta.expiresAt) - now;
+      if (!sameTtl(ttl, storedTtl)) {
+        const seconds = (ms: number | null) => (ms === null ? 'none' : `${Math.floor(ms / 1000)}s`);
+        mismatches.push({ key: keyName, reason: `TTL mismatch: Redis=${seconds(ttl)} dest=${seconds(storedTtl)}` });
+        continue;
       }
-
-      if (redisType === 'string') {
-        const redisVal = await redisClient.get(keyName);
-        const destVal = dest.value;
-        if (String(redisVal ?? '') !== String(destVal ?? '')) {
-          mismatches.push({ key: keyName, reason: 'value mismatch (string)' });
-          continue;
-        }
-      } else if (redisType === 'hash') {
-        const redisObj = await redisClient.hGetAll(keyName);
-        const destObj = (dest.value || {}) as Record<string, string>;
-        const redisKeys = Object.keys(redisObj || {}).sort();
-        const destKeys = Object.keys(destObj).sort();
-        if (redisKeys.join(',') !== destKeys.join(',')) {
-          mismatches.push({ key: keyName, reason: 'hash field mismatch' });
-          continue;
-        }
-        for (const f of redisKeys) {
-          if (String((redisObj || {})[f]) !== String(destObj[f])) {
-            mismatches.push({ key: keyName, reason: `hash field '${f}' value mismatch` });
-            break;
-          }
-        }
-        if (mismatches[mismatches.length - 1]?.key === keyName) continue;
-      } else if (redisType === 'set') {
-        const redisMembers = (await redisClient.sMembers(keyName)).sort();
-        const destMembers = ((dest.value || []) as string[]).slice().sort();
-        if (redisMembers.length !== destMembers.length || redisMembers.join(',') !== destMembers.join(',')) {
-          mismatches.push({ key: keyName, reason: 'set members mismatch' });
-          continue;
-        }
-      } else if (redisType === 'list') {
-        const redisList = await redisClient.lRange(keyName, 0, -1);
-        const destList = (dest.value || []) as string[];
-        if (redisList.length !== destList.length || redisList.join(',') !== destList.join(',')) {
-          mismatches.push({ key: keyName, reason: 'list elements mismatch' });
-          continue;
-        }
-      } else if (redisType === 'zset') {
-        const redisZ = await redisClient.zRangeWithScores(keyName, 0, -1);
-        const destZ = (dest.value || []) as ZsetEntry[];
-        if (redisZ.length !== destZ.length) {
-          mismatches.push({ key: keyName, reason: 'zset cardinality mismatch' });
-          continue;
-        }
-        for (let i = 0; i < redisZ.length; i++) {
-          const r = redisZ[i];
-          const d = destZ[i];
-          if (r.value !== d.member || Number(r.score) !== Number(d.score)) {
-            mismatches.push({ key: keyName, reason: 'zset member/score mismatch' });
-            break;
-          }
-        }
-        if (mismatches[mismatches.length - 1]?.key === keyName) continue;
-      }
-
-      matched++;
+      const reason = await compareValue(redisClient, storages, key, type);
+      if (reason) mismatches.push({ key: keyName, reason });
+      else matched++;
     } catch (err) {
       mismatches.push({ key: keyName, reason: err instanceof Error ? err.message : String(err) });
     }

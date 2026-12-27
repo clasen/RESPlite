@@ -19,7 +19,8 @@ import {
 } from './registry.ts';
 import type { MigrationRun } from './registry.ts';
 import { importKeyFromRedis } from './import-one.ts';
-import type { MigrationRedisClient, MigrationScanReply } from './redis-client.ts';
+import { scanSourceKeys } from './source-reader.ts';
+import type { MigrationRedisClient } from './redis-client.ts';
 
 /** Run row plus throughput and ETA fields, passed to `onProgress`. */
 export interface BulkProgress extends MigrationRun {
@@ -54,18 +55,6 @@ export interface BulkImportOptions {
   resume?: boolean;
   /** Called after checkpoint with run row. */
   onProgress?: (run: BulkProgress) => void;
-}
-
-function parseScanResult(result: MigrationScanReply): { cursor: number; keys: string[] } {
-  if (Array.isArray(result)) {
-    return { cursor: parseInt(result[0], 10), keys: result[1] || [] };
-  }
-  if (result && typeof result === 'object') {
-    const cursor = typeof result.cursor === 'number' ? result.cursor : parseInt(String(result.cursor), 10);
-    const keys = result.keys || [];
-    return { cursor, keys };
-  }
-  return { cursor: 0, keys: [] };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -135,7 +124,7 @@ export async function runBulkImport(
     const sets = createSetsStorage(db, keys);
     const lists = createListsStorage(db, keys);
     const zsets = createZsetsStorage(db, keys);
-    const storages = { keys, strings, hashes, sets, lists, zsets };
+    const storages = { db, keys, strings, hashes, sets, lists, zsets };
 
     createRun(db, runId, sourceUri, { scan_count_hint: scan_count });
     let run = getRun(db, runId);
@@ -190,15 +179,14 @@ export async function runBulkImport(
 
     outer: do {
       if (!await canContinue()) break;
-      const result = await redisClient.scan(cursor, { COUNT: scan_count });
-      const parsed = parseScanResult(result);
-      const keyList = parsed.keys;
+      const page = await scanSourceKeys(redisClient, cursor, scan_count);
+      const keyList = page.keys;
 
       for (let i = 0; i < keyList.length; i += workerCount) {
         if (!await canContinue()) break outer;
         const chunk = keyList.slice(i, i + workerCount);
         const results = await Promise.all(
-          chunk.map(async (keyName: string) => {
+          chunk.map(async (keyName) => {
             await awaitRateLimit();
             const now = Date.now();
             const outcome = await importKeyFromRedis(redisClient, keyName, storages, { now });
@@ -217,7 +205,7 @@ export async function runBulkImport(
             skipped_keys++;
           } else {
             error_keys++;
-            logError(db, runId, 'bulk', outcome.error ? 'Import failed' : 'Skipped', keyName);
+            logError(db, runId, 'bulk', `Import failed: ${outcome.message}`, keyName);
           }
 
           const now2 = Date.now();
@@ -238,7 +226,7 @@ export async function runBulkImport(
       // A SCAN cursor points beyond its entire page. Persist counters and cursor
       // together only after all its writes, so an interrupted page can be replayed.
       if (abortRequested) break;
-      cursor = parsed.cursor;
+      cursor = page.cursor;
       if (cursor !== 0) updateBulkProgress(db, runId, progress());
     } while (cursor !== 0);
 

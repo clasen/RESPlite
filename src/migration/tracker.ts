@@ -90,10 +90,8 @@ export async function startDirtyTracker({
   await subClient.connect();
 
   let totalEvents = 0;
-  await subClient.pSubscribe(KEYEVENT_PATTERN, (message, channel) => {
-    const event = typeof channel === 'string'
-      ? channel.split(':').pop()!
-      : String(channel ?? '').split(':').pop() || 'unknown';
+  await subClient.pSubscribe(KEYEVENT_PATTERN, (message: Buffer, channel: Buffer) => {
+    const event = channel.toString().split(':').pop() || 'unknown';
     try {
       upsertDirtyKey(db, runId, message, event);
       totalEvents += 1;
@@ -101,7 +99,7 @@ export async function startDirtyTracker({
         Promise.resolve(
           onProgress({
             runId,
-            key: message,
+            key: message.toString(),
             event,
             totalEvents,
             at: new Date().toISOString(),
@@ -113,7 +111,7 @@ export async function startDirtyTracker({
     } catch (err) {
       logError(db, runId, 'dirty_apply', err instanceof Error ? err.message : String(err), message);
     }
-  });
+  }, true);
 
   return {
     /**

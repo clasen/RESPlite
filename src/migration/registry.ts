@@ -167,38 +167,47 @@ export function upsertDirtyKey(db: Database, runId: string, key: Buffer | string
     .run(now, runId);
 }
 
+/** A tracked key and how many events it had when it was fetched. */
+export interface DirtyKeyRow {
+  key: Buffer;
+  events: number;
+}
+
 /**
  * Get a batch of dirty keys for delta apply. ORDER BY last_seen_at ASC, LIMIT.
  * @param state - 'dirty'
  */
-export function getDirtyBatch(db: Database, runId: string, state: DirtyKeyState, limit: number): { key: Buffer }[] {
+export function getDirtyBatch(db: Database, runId: string, state: DirtyKeyState, limit: number): DirtyKeyRow[] {
   const rows = db.prepare(`
-    SELECT key FROM migration_dirty_keys
+    SELECT key, events_count AS events FROM migration_dirty_keys
     WHERE run_id = ? AND state = ?
     ORDER BY last_seen_at ASC
     LIMIT ?
   `).all(runId, state, limit);
-  return rows.map((r) => ({ key: r.key instanceof Buffer ? r.key : Buffer.from(r.key) }));
+  return rows.map((r) => ({ key: r.key instanceof Buffer ? r.key : Buffer.from(r.key), events: r.events }));
 }
 
 /**
- * Mark a dirty key as applied or deleted and update run counters.
+ * Close a dirty key with the outcome of its reconciliation and update run counters.
+ * An event that arrived after the key was fetched leaves it pending, because what was
+ * reconciled may already be stale. A deletion ends as `applied`: `deleted` means pending.
  */
-export function markDirtyState(
+export function settleDirtyKey(
   db: Database,
   runId: string,
-  key: Buffer | string,
-  state: 'applied' | 'deleted' | 'skipped' | 'error'
+  { key, events }: DirtyKeyRow,
+  outcome: 'applied' | 'deleted' | 'skipped' | 'error'
 ): void {
-  const keyBlob = asBlob(key);
   const now = Date.now();
-  db.prepare('UPDATE migration_dirty_keys SET state = ? WHERE run_id = ? AND key = ?')
-    .run(state, runId, keyBlob);
+  const { changes } = db.prepare(
+    'UPDATE migration_dirty_keys SET state = ? WHERE run_id = ? AND key = ? AND events_count = ?'
+  ).run(outcome === 'deleted' ? 'applied' : outcome, runId, key, events);
+  if (changes === 0) return;
 
-  if (state === 'applied') {
+  if (outcome === 'applied') {
     db.prepare('UPDATE migration_runs SET dirty_keys_applied = dirty_keys_applied + 1, updated_at = ? WHERE run_id = ?')
       .run(now, runId);
-  } else if (state === 'deleted') {
+  } else if (outcome === 'deleted') {
     db.prepare('UPDATE migration_runs SET dirty_keys_deleted = dirty_keys_deleted + 1, updated_at = ? WHERE run_id = ?')
       .run(now, runId);
   }

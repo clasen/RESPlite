@@ -9,10 +9,9 @@ import { createHashesStorage } from '../storage/sqlite/hashes.ts';
 import { createSetsStorage } from '../storage/sqlite/sets.ts';
 import { createListsStorage } from '../storage/sqlite/lists.ts';
 import { createZsetsStorage } from '../storage/sqlite/zsets.ts';
-import { getRun, getDirtyBatch, markDirtyState, logError, RUN_STATUS } from './registry.ts';
+import { getRun, getDirtyBatch, settleDirtyKey, logError, RUN_STATUS } from './registry.ts';
 import type { MigrationRun } from './registry.ts';
 import { importKeyFromRedis } from './import-one.ts';
-import type { ImportKeyResult } from './import-one.ts';
 import type { MigrationRedisClient } from './redis-client.ts';
 
 /** Run row plus dirty-apply throughput, pending counts and ETA, passed to `onProgress`. */
@@ -42,12 +41,6 @@ export interface ApplyDirtyOptions {
   /** Called after each batch with the current run row. */
   onProgress?: (run: DirtyProgress) => void | Promise<void>;
 }
-
-type DirtyKeyOutcome = { keyBuf: Buffer; keyName: string } & (
-  | { state: 'deleted' }
-  | { state: 'imported'; outcome: ImportKeyResult }
-  | { state: 'exception'; error: unknown }
-);
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -128,7 +121,7 @@ export async function runApplyDirty(
   const sets = createSetsStorage(db, keys);
   const lists = createListsStorage(db, keys);
   const zsets = createZsetsStorage(db, keys);
-  const storages = { keys, strings, hashes, sets, lists, zsets };
+  const storages = { db, keys, strings, hashes, sets, lists, zsets };
 
   const minIntervalMs = max_rps > 0 ? 1000 / max_rps : 0;
   const workerCount = Number.isFinite(concurrency) ? Math.max(1, Math.floor(concurrency)) : 1;
@@ -200,55 +193,27 @@ export async function runApplyDirty(
 
       const chunk = dirtyBatch.slice(i, i + workerCount);
       const results = await Promise.all(
-        chunk.map(async ({ key: keyBuf }): Promise<DirtyKeyOutcome> => {
-          const keyName = keyBuf.toString('utf8');
-          try {
-            await awaitRateLimit();
-            const type = (await redisClient.type(keyName)).toLowerCase();
-            if (type === 'none' || !type) {
-              return { keyBuf, keyName, state: 'deleted' };
-            }
-            const outcome = await importKeyFromRedis(redisClient, keyName, storages, {});
-            return { keyBuf, keyName, state: 'imported', outcome };
-          } catch (err) {
-            return { keyBuf, keyName, state: 'exception', error: err };
-          }
+        chunk.map(async (row) => {
+          await awaitRateLimit();
+          return { row, outcome: await importKeyFromRedis(redisClient, row.key, storages, {}) };
         })
       );
 
-      for (const result of results) {
+      for (const { row, outcome } of results) {
         try {
-          if (result.state === 'deleted') {
-            keys.delete(result.keyBuf);
-            markDirtyState(db, runId, result.keyBuf, 'deleted');
-          } else if (result.state === 'imported') {
-            if (result.outcome.ok) {
-              markDirtyState(db, runId, result.keyBuf, 'applied');
-            } else if (result.outcome.skipped) {
-              markDirtyState(db, runId, result.keyBuf, 'skipped');
-            } else {
-              logError(
-                db,
-                runId,
-                'dirty_apply',
-                result.outcome.error ? 'Import failed' : 'Skipped',
-                result.keyName
-              );
-              markDirtyState(db, runId, result.keyBuf, 'error');
-            }
+          if (outcome.ok) {
+            settleDirtyKey(db, runId, row, 'applied');
+          } else if (outcome.skipped) {
+            // The source no longer holds what the destination may have from the bulk import.
+            keys.delete(row.key);
+            settleDirtyKey(db, runId, row, outcome.missing ? 'deleted' : 'skipped');
           } else {
-            logError(
-              db,
-              runId,
-              'dirty_apply',
-              result.error instanceof Error ? result.error.message : String(result.error),
-              result.keyBuf
-            );
-            markDirtyState(db, runId, result.keyBuf, 'error');
+            logError(db, runId, 'dirty_apply', `Import failed: ${outcome.message}`, row.key);
+            settleDirtyKey(db, runId, row, 'error');
           }
         } catch (err) {
-          logError(db, runId, 'dirty_apply', err instanceof Error ? err.message : String(err), result.keyBuf);
-          markDirtyState(db, runId, result.keyBuf, 'error');
+          logError(db, runId, 'dirty_apply', err instanceof Error ? err.message : String(err), row.key);
+          settleDirtyKey(db, runId, row, 'error');
         } finally {
           totalProcessed++;
         }
@@ -264,8 +229,6 @@ export async function runApplyDirty(
 
     // ── Apply deletions recorded by the tracker (del / expired events) ──
     // The tracker already determined these keys are gone; delete from destination.
-    // Marked as 'deleted' in the run counter; state changed away from 'deleted'
-    // so the next getDirtyBatch call won't return them again (avoiding infinite loop).
     for (let i = 0; i < deletedBatch.length; i += workerCount) {
       r = getRun(db, runId);
       if (r && r.status === RUN_STATUS.ABORTED) {
@@ -282,21 +245,13 @@ export async function runApplyDirty(
       }
 
       const chunk = deletedBatch.slice(i, i + workerCount);
-      for (const { key: keyBuf } of chunk) {
+      for (const row of chunk) {
         try {
-          keys.delete(keyBuf);
-          // Increment dirty_keys_deleted counter and transition state out of 'deleted'
-          // so this key is not re-processed in the next batch iteration.
-          const now = Date.now();
-          db.prepare(
-            `UPDATE migration_dirty_keys SET state = 'applied', last_seen_at = ? WHERE run_id = ? AND key = ?`
-          ).run(now, runId, keyBuf);
-          db.prepare(
-            `UPDATE migration_runs SET dirty_keys_deleted = dirty_keys_deleted + 1, updated_at = ? WHERE run_id = ?`
-          ).run(now, runId);
+          keys.delete(row.key);
+          settleDirtyKey(db, runId, row, 'deleted');
         } catch (err) {
-          logError(db, runId, 'dirty_apply', err instanceof Error ? err.message : String(err), keyBuf);
-          markDirtyState(db, runId, keyBuf, 'error');
+          logError(db, runId, 'dirty_apply', err instanceof Error ? err.message : String(err), row.key);
+          settleDirtyKey(db, runId, row, 'error');
         } finally {
           totalProcessed++;
         }

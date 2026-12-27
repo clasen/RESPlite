@@ -176,6 +176,7 @@ describe('Maintained key counter', () => {
     const db = openDb(tmpDbPath());
     const keys = createKeysStorage(db);
     const storages = {
+      db,
       keys,
       strings: createStringsStorage(db, keys),
       hashes: createHashesStorage(db, keys),

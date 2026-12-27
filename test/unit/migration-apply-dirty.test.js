@@ -5,6 +5,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../../src/storage/sqlite/db.ts';
+import { createEngine } from '../../src/engine/engine.ts';
 import { runApplyDirty } from '../../src/migration/apply-dirty.ts';
 import { createRun, upsertDirtyKey, getDirtyCounts } from '../../src/migration/registry.ts';
 import { tmpDbPath } from '../helpers/tmp.js';
@@ -97,5 +98,47 @@ describe('migration apply-dirty', () => {
     assert.equal(counts.dirty, 0);
     assert.equal(counts.deleted, 0);
     assert.equal(counts.applied, totalKeys);
+  });
+
+  it('imports again a key that changed while it was being read', async () => {
+    const dbPath = tmpDbPath();
+    const runId = 'changed-while-read';
+    const db = openDb(dbPath, { pragmaTemplate: 'minimal' });
+    createRun(db, runId, 'redis://x:6379');
+    upsertDirtyKey(db, runId, 'k', 'set');
+
+    const redis = new FakeRedisStringClient({ k: 'old' }, 0);
+    const read = redis.get.bind(redis);
+    redis.get = async (key) => {
+      const value = await read(key);
+      if (value === 'old') {
+        redis.values.set('k', 'new');
+        upsertDirtyKey(db, runId, 'k', 'set');
+      }
+      return value;
+    };
+    const run = await runApplyDirty(redis, dbPath, runId, { pragmaTemplate: 'minimal' });
+
+    assert.equal(createEngine({ db }).get('k').toString(), 'new');
+    assert.equal(run.dirty_keys_applied, 1);
+    assert.equal(getDirtyCounts(db, runId).dirty, 0);
+    db.close();
+  });
+
+  it('counts each deleted key once', async () => {
+    const dbPath = tmpDbPath();
+    const runId = 'deleted-once';
+    const db = openDb(dbPath, { pragmaTemplate: 'minimal' });
+    const engine = createEngine({ db });
+    createRun(db, runId, 'redis://x:6379');
+    for (const [key, event] of [['renamed', 'rename_from'], ['removed', 'del']]) {
+      engine.set(key, 'v');
+      upsertDirtyKey(db, runId, key, event);
+    }
+    const run = await runApplyDirty(new FakeRedisStringClient({}, 0), dbPath, runId, { pragmaTemplate: 'minimal' });
+
+    assert.equal(engine.dbsize(), 0);
+    assert.equal(run.dirty_keys_deleted, 2);
+    db.close();
   });
 });

@@ -3,7 +3,18 @@
  * SPEC_F §F.7.1, F.8.2.
  */
 
-import { asKey, asValue } from '../util/buffers.ts';
+import { asKey } from '../util/buffers.ts';
+import { runInTransaction } from '../storage/sqlite/tx.ts';
+import {
+  readSourceHash,
+  readSourceList,
+  readSourcePttl,
+  readSourceSet,
+  readSourceString,
+  readSourceType,
+  readSourceZset,
+} from './source-reader.ts';
+import type Database from '../storage/sqlite/driver.ts';
 import type { createKeysStorage } from '../storage/sqlite/keys.ts';
 import type { createStringsStorage } from '../storage/sqlite/strings.ts';
 import type { createHashesStorage } from '../storage/sqlite/hashes.ts';
@@ -14,6 +25,7 @@ import type { MigrationRedisClient } from './redis-client.ts';
 
 /** Destination storages a key is written to. */
 export interface ImportStorages {
+  db: Database;
   keys: ReturnType<typeof createKeysStorage>;
   strings: ReturnType<typeof createStringsStorage>;
   hashes: ReturnType<typeof createHashesStorage>;
@@ -30,43 +42,25 @@ export interface ImportKeyOptions {
 export interface ImportKeyResult {
   ok: boolean;
   skipped?: boolean;
+  /** Set with `skipped` when the key no longer exists in Redis. */
+  missing?: boolean;
   error?: boolean;
+  /** Why the import failed; set with `error`. */
+  message?: string;
   bytes?: number;
 }
 
 const SUPPORTED_TYPES = new Set(['string', 'hash', 'set', 'list', 'zset']);
 
-function toBuffer(value: NonNullable<unknown>): Buffer;
-function toBuffer(value: unknown): Buffer | null;
-function toBuffer(value: unknown): Buffer | null {
-  if (value == null) return null;
-  if (Buffer.isBuffer(value)) return value;
-  if (typeof value === 'string') return Buffer.from(value, 'utf8');
-  return Buffer.from(String(value), 'utf8');
-}
-
-function parseZscanResult(raw: unknown): { cursor: number; entries: Array<{ value: NonNullable<unknown>; score: number }> } {
-  if (!Array.isArray(raw) || raw.length < 2) {
-    return { cursor: 0, entries: [] };
-  }
-  const cursor = parseInt(String(raw[0] ?? '0'), 10) || 0;
-  const flat = Array.isArray(raw[1]) ? raw[1] : [];
-  const entries: Array<{ value: NonNullable<unknown>; score: number }> = [];
-  for (let i = 0; i < flat.length; i += 2) {
-    const member = flat[i];
-    const score = flat[i + 1];
-    if (member == null || score == null) continue;
-    entries.push({ value: member, score: Number(score) });
-  }
-  return { cursor, entries };
-}
+const MISSING: ImportKeyResult = { ok: false, skipped: true, missing: true };
 
 /**
- * Fetch one key from Redis and write to storages. Idempotent (upsert).
+ * Fetch one key from Redis and replace it in the destination. Idempotent: whatever the
+ * destination held under that name, of any type, is gone once the first write commits.
  */
 export async function importKeyFromRedis(
   redisClient: MigrationRedisClient,
-  keyName: string,
+  keyName: string | Buffer,
   storages: ImportStorages,
   options: ImportKeyOptions = {}
 ): Promise<ImportKeyResult> {
@@ -74,111 +68,69 @@ export async function importKeyFromRedis(
   const zsetScanCount = Number.isFinite(options.zsetScanCount)
     ? Math.max(10, Math.floor(options.zsetScanCount as number))
     : 1000;
-  const { keys, strings, hashes, sets, lists, zsets } = storages;
+  const { db, keys, strings, hashes, sets, lists, zsets } = storages;
+  const key = asKey(keyName);
 
   try {
-    const type = (await redisClient.type(keyName)).toLowerCase();
-    if (!SUPPORTED_TYPES.has(type)) {
-      return { ok: false, skipped: true };
-    }
+    const [type, pttl] = await Promise.all([readSourceType(redisClient, key), readSourcePttl(redisClient, key)]);
+    if (type === 'none') return MISSING;
+    if (!SUPPORTED_TYPES.has(type)) return { ok: false, skipped: true };
 
-    let pttl = await redisClient.pTTL(keyName);
-    if (pttl === -2) pttl = -1;
-    const expiresAt = pttl > 0 ? now + pttl : null;
-    const keyBuf = asKey(keyName);
-
-    let bytes = keyBuf.length;
+    if (pttl === -2) return MISSING;
+    const expiresAt = pttl >= 0 ? now + pttl : null;
+    let bytes = key.length;
 
     if (type === 'string') {
-      const value = await redisClient.get(keyName);
-      if (value === undefined || value === null) return { ok: false, skipped: true };
-      const valBuf = asValue(value);
-      bytes += valBuf.length;
-      strings.set(keyBuf, valBuf, { expiresAt, updatedAt: now });
-      return { ok: true, bytes };
-    }
-
-    if (type === 'hash') {
-      const obj = await redisClient.hGetAll(keyName);
-      if (!obj || typeof obj !== 'object') return { ok: false, skipped: true };
-      const pairs: Buffer[] = [];
-      for (const [f, v] of Object.entries(obj)) {
-        const fb = toBuffer(f);
-        const vb = toBuffer(v);
-        pairs.push(fb, vb);
-        bytes += fb.length + vb.length;
+      const value = await readSourceString(redisClient, key);
+      if (value === null) return MISSING;
+      bytes += value.length;
+      runInTransaction(db, () => {
+        keys.delete(key);
+        strings.set(key, value, { expiresAt, updatedAt: now });
+      });
+    } else if (type === 'hash') {
+      const fields = await readSourceHash(redisClient, key);
+      if (fields.length === 0) return MISSING;
+      for (const { field, value } of fields) bytes += field.length + value.length;
+      runInTransaction(db, () => {
+        keys.delete(key);
+        hashes.setMultiple(key, fields.flatMap(({ field, value }) => [field, value]), { updatedAt: now });
+        for (const field of fields) {
+          if (field.expiresAt !== null) hashes.setFieldExpire(key, field.field, field.expiresAt);
+        }
+        keys.setExpires(key, expiresAt, now);
+      });
+    } else if (type === 'set') {
+      const members = await readSourceSet(redisClient, key);
+      if (members.length === 0) return MISSING;
+      for (const member of members) bytes += member.length;
+      runInTransaction(db, () => {
+        keys.delete(key);
+        sets.add(key, members, { updatedAt: now });
+        keys.setExpires(key, expiresAt, now);
+      });
+    } else if (type === 'list') {
+      const items = await readSourceList(redisClient, key);
+      if (items.length === 0) return MISSING;
+      for (const item of items) bytes += item.length;
+      lists.replace(key, items, expiresAt, now);
+    } else {
+      let replaced = false;
+      for await (const entries of readSourceZset(redisClient, key, zsetScanCount)) {
+        if (entries.length === 0) continue;
+        for (const { member } of entries) bytes += member.length + 8;
+        runInTransaction(db, () => {
+          if (!replaced) keys.delete(key);
+          zsets.add(key, entries, { updatedAt: now });
+          keys.setExpires(key, expiresAt, now);
+        });
+        replaced = true;
       }
-      if (pairs.length === 0) return { ok: false, skipped: true };
-      hashes.setMultiple(keyBuf, pairs, { updatedAt: now });
-      keys.setExpires(keyBuf, expiresAt, now);
-      return { ok: true, bytes };
+      if (!replaced) return MISSING;
     }
-
-    if (type === 'set') {
-      const members = await redisClient.sMembers(keyName);
-      if (!members || !members.length) return { ok: false, skipped: true };
-      const memberBuffers = members.map((m) => toBuffer(m));
-      for (const b of memberBuffers) bytes += b.length;
-      sets.add(keyBuf, memberBuffers, { updatedAt: now });
-      keys.setExpires(keyBuf, expiresAt, now);
-      return { ok: true, bytes };
-    }
-
-    if (type === 'list') {
-      const elements = await redisClient.lRange(keyName, 0, -1);
-      if (!elements || !elements.length) return { ok: false, skipped: true };
-      const valueBuffers = elements.map((e) => toBuffer(e));
-      for (const b of valueBuffers) bytes += b.length;
-      lists.replace(keyBuf, valueBuffers, expiresAt, now);
-      return { ok: true, bytes };
-    }
-
-    if (type === 'zset') {
-      try {
-        // Use cursor-based reads to avoid loading very large sorted sets in one call.
-        let cursor = 0;
-        let wroteAny = false;
-        do {
-          const raw = await redisClient.sendCommand([
-            'ZSCAN',
-            keyName,
-            String(cursor),
-            'COUNT',
-            String(zsetScanCount),
-          ]);
-          const parsed = parseZscanResult(raw);
-          cursor = parsed.cursor;
-          if (parsed.entries.length === 0) continue;
-          const pairs = parsed.entries.map((item) => ({
-            member: toBuffer(item.value),
-            score: Number(item.score),
-          }));
-          for (const p of pairs) bytes += p.member.length + 8;
-          zsets.add(keyBuf, pairs, { updatedAt: now });
-          wroteAny = true;
-        } while (cursor !== 0);
-
-        if (!wroteAny) return { ok: false, skipped: true };
-        keys.setExpires(keyBuf, expiresAt, now);
-        return { ok: true, bytes };
-      } catch {
-        // Fallback for clients/backends without command passthrough support.
-        const withScores = await redisClient.zRangeWithScores(keyName, 0, -1);
-        if (!withScores || !withScores.length) return { ok: false, skipped: true };
-        const pairs = withScores.map((item) => ({
-          member: toBuffer(item.value),
-          score: Number(item.score),
-        }));
-        for (const p of pairs) bytes += p.member.length + 8;
-        zsets.add(keyBuf, pairs, { updatedAt: now });
-        keys.setExpires(keyBuf, expiresAt, now);
-        return { ok: true, bytes };
-      }
-    }
-
-    return { ok: false, skipped: true };
+    return { ok: true, bytes };
   } catch (err) {
-    return { ok: false, error: true };
+    return { ok: false, error: true, message: err instanceof Error ? err.message : String(err) };
   }
 }
 
