@@ -4,11 +4,11 @@
 
 SCAN is part of the v1 scope.
 
-### 17.1 Minimum supported form
+### 17.1 Supported form
 
-Required in v1:
+- `SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]`
 
-- `SCAN cursor`
+`COUNT` is the number of keys visited per call. `MATCH` and `TYPE` filter that page, so it can come back empty before the scan ends.
 
 ### 17.2 Response shape
 
@@ -20,15 +20,6 @@ The response should follow Redis-like shape:
 ### 17.3 Implementation note
 
 A simple initial strategy is acceptable, such as lexicographic traversal over `redis_keys.key`.
-
-### 17.4 Future extensions
-
-Possible later additions:
-
-- `MATCH pattern`
-- `COUNT n`
-
-These are not required in the first implementation.
 
 ---
 

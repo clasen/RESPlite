@@ -33,6 +33,10 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
       WHERE h.key = ? AND h.field = ?`
   );
   const getAllStmt = db.prepare('SELECT field, value FROM redis_hashes WHERE key = ?').raw(true);
+  const copyRowsStmt = db.prepare(
+    `INSERT INTO redis_hashes (key, field, value)
+     SELECT ?, field, value FROM redis_hashes WHERE key = ?`
+  );
   const getAllLiveStmt = db
     .prepare(
       `SELECT h.field, h.value
@@ -577,13 +581,10 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
 
     /** Copy all field/value rows from oldKey to newKey. Caller ensures newKey exists in redis_keys. */
     copyKey(oldKey: Buffer, newKey: Buffer): void {
-      const rows = getAllStmt.all(oldKey);
-      for (const row of rows) {
-        insertStmt.run(newKey, row[0], row[1]);
-      }
+      const copied = Number(copyRowsStmt.run(newKey, oldKey).changes);
       copyFieldTtlsStmt.run(newKey, oldKey);
       const sourceMeta = keys.get(oldKey);
-      const nextCount = sourceMeta && sourceMeta.hashCount != null ? sourceMeta.hashCount : rows.length;
+      const nextCount = sourceMeta && sourceMeta.hashCount != null ? sourceMeta.hashCount : copied;
       keys.setHashCount(newKey, nextCount, { touchUpdatedAt: false });
     },
   };

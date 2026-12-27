@@ -36,6 +36,13 @@ export function expectZset(meta: TypedMeta): void {
   if (meta && meta.type !== KEY_TYPES.ZSET) throw new Error(wrongType());
 }
 
+/** Null pops one element and replies with it alone; a number replies with an array. */
+export function assertPopCount(count: number | null): void {
+  if (count !== null && !(Number.isInteger(count) && count >= 0)) {
+    throw new Error('ERR value is out of range, must be positive');
+  }
+}
+
 export function typeName(meta: TypedMeta): string {
   if (!meta) return 'none';
   return TYPE_NAMES[meta.type] ?? 'none';

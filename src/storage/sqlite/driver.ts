@@ -17,9 +17,10 @@ export type Row = Record<string, any>;
 export type { SQLInputValue };
 
 function toBuffer(value: unknown): SqlValue {
-  return value instanceof Uint8Array && !Buffer.isBuffer(value)
-    ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
-    : (value as SqlValue);
+  if (!(value instanceof Uint8Array) || Buffer.isBuffer(value)) return value as SqlValue;
+  // node:sqlite returns empty BLOBs without backing memory and would bind them back as NULL.
+  if (value.byteLength === 0) return Buffer.alloc(0);
+  return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
 }
 
 function normalizeValues(values: unknown[]): SqlValue[] {
@@ -91,6 +92,14 @@ export class Statement {
 }
 
 type AnyFunction = (...args: any[]) => any;
+
+const SQLITE_BUSY = 5;
+
+/** Another connection held the database lock for longer than busy_timeout. */
+export function isDatabaseBusy(error: unknown): boolean {
+  // Extended result codes keep the primary code in the low byte.
+  return error instanceof Error && ((error as { errcode?: number }).errcode! & 0xff) === SQLITE_BUSY;
+}
 
 export default class Database {
   #db: DatabaseSync;

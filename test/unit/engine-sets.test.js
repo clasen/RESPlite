@@ -10,6 +10,22 @@ describe('Engine sets', () => {
   const db = openDb(dbPath);
   const engine = createEngine({ db });
 
+  it('SRANDMEMBER and SPOP of one member reach every member and end on an empty key', () => {
+    const members = ['a', 'b', 'c', 'd'];
+    engine.sadd('random', ...members);
+
+    const seen = new Set();
+    for (let i = 0; i < 500; i++) seen.add(String(engine.srandmember('random')));
+    assert.deepEqual([...seen].sort(), members);
+    assert.equal(engine.scard('random'), 4);
+
+    const popped = members.map(() => String(engine.spop('random')));
+    assert.deepEqual(popped.sort(), members);
+    assert.equal(engine.type('random'), 'none');
+    assert.equal(engine.spop('random'), null);
+    assert.equal(engine.srandmember('random'), null);
+  });
+
   it('SADD and SMEMBERS', () => {
     engine.sadd('tags', 'a', 'b', 'c');
     const members = engine.smembers('tags');

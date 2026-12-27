@@ -113,6 +113,17 @@ describe('Cache', () => {
     assert.equal(lru.get('b').value.toString(), 'bb');
   });
 
+  it('evicts the least recently used entries when a replacement grows', () => {
+    const lru = createLRU({ maxEntries: 10, maxBytes: 6 });
+    for (const key of ['a', 'b', 'c']) lru.set(key, { value: Buffer.from('12') });
+    lru.set('a', { value: Buffer.from('1234') });
+
+    assert.equal(lru.get('b'), null);
+    assert.equal(lru.get('c').value.toString(), '12');
+    assert.equal(lru.get('a').value.toString(), '1234');
+    assert.deepEqual({ entries: lru.stats.entries, bytes: lru.stats.bytes }, { entries: 2, bytes: 6 });
+  });
+
   it('does not cache an oversized value or evict unrelated hot entries', () => {
     const lru = createLRU({ maxEntries: 10, maxBytes: 4 });
     lru.set('hot', { value: Buffer.from('1234') });

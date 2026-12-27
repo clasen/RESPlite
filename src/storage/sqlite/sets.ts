@@ -12,8 +12,17 @@ export function createSetsStorage(db: Database, keys: KeysStorage) {
   const deleteStmt = db.prepare('DELETE FROM redis_sets WHERE key = ? AND member = ?');
   const deleteAllStmt = db.prepare('DELETE FROM redis_sets WHERE key = ?');
   const membersStmt = db.prepare('SELECT member FROM redis_sets WHERE key = ? ORDER BY member');
+  const memberAtStmt = db.prepare('SELECT member FROM redis_sets WHERE key = ? ORDER BY member LIMIT 1 OFFSET ?').pluck();
   const hasStmt = db.prepare('SELECT 1 FROM redis_sets WHERE key = ? AND member = ? LIMIT 1');
   const countStmt = db.prepare('SELECT COUNT(*) AS n FROM redis_sets WHERE key = ?');
+  const copyRowsStmt = db.prepare(
+    `INSERT INTO redis_sets (key, member)
+     SELECT ?, member FROM redis_sets WHERE key = ?`
+  );
+
+  function randomMember(key: Buffer, size: number): Buffer {
+    return memberAtStmt.get(key, Math.floor(Math.random() * size));
+  }
 
   return {
     add(key: Buffer, members: Buffer[], options: { updatedAt?: number } = {}): number {
@@ -96,21 +105,21 @@ export function createSetsStorage(db: Database, keys: KeysStorage) {
 
     /** Copy all members from oldKey to newKey. Caller ensures newKey exists in redis_keys. */
     copyKey(oldKey: Buffer, newKey: Buffer): void {
-      const rows = membersStmt.all(oldKey);
-      for (const r of rows) {
-        insertStmt.run(newKey, r.member);
-      }
+      const copied = Number(copyRowsStmt.run(newKey, oldKey).changes);
       const sourceMeta = keys.get(oldKey);
-      const nextCount = sourceMeta && sourceMeta.setCount != null ? sourceMeta.setCount : rows.length;
+      const nextCount = sourceMeta && sourceMeta.setCount != null ? sourceMeta.setCount : copied;
       keys.setSetCount(newKey, nextCount, { touchUpdatedAt: false });
     },
 
     /** Get random members without removing. count null/1 = single; count > 0 = up to count distinct; count < 0 = |count| with replacement. */
     getRandomMembers(key: Buffer, count: number | null | undefined): Buffer | Buffer[] | null {
-      const arr: Buffer[] = membersStmt.all(key).map((r) => r.member);
-      if (arr.length === 0) return count != null && count !== 1 ? [] : null;
       const c = count == null ? 1 : count;
-      if (c === 1) return arr[Math.floor(Math.random() * arr.length)];
+      if (c === 1) {
+        const size = this.count(key);
+        return size === 0 ? null : randomMember(key, size);
+      }
+      const arr: Buffer[] = membersStmt.all(key).map((r) => r.member);
+      if (arr.length === 0) return [];
       if (c > 0) {
         const shuffled = arr.slice();
         for (let i = shuffled.length - 1; i > 0; i--) {
@@ -127,25 +136,22 @@ export function createSetsStorage(db: Database, keys: KeysStorage) {
     /** Remove and return random members. Returns single member or array. */
     popRandom(key: Buffer, count: number | null | undefined, options: { updatedAt?: number } = {}): Buffer | Buffer[] | null {
       return runInTransaction(db, () => {
-        const arr: Buffer[] = membersStmt.all(key).map((r) => r.member);
-        if (arr.length === 0) return count != null && count !== 1 ? [] : null;
         const c = count == null ? 1 : count;
+        const size = this.count(key);
+        if (size === 0) return count != null && count !== 1 ? [] : null;
         let chosen: Buffer[];
         if (c === 1) {
-          chosen = [arr[Math.floor(Math.random() * arr.length)]];
-        } else if (c > 0) {
-          const shuffled = arr.slice();
+          chosen = [randomMember(key, size)];
+        } else {
+          const shuffled: Buffer[] = membersStmt.all(key).map((r) => r.member);
           for (let i = shuffled.length - 1; i > 0; i--) {
             const j = Math.floor(Math.random() * (i + 1));
             [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
           }
-          chosen = shuffled.slice(0, Math.min(c, shuffled.length));
-        } else {
-          chosen = [];
-          for (let i = 0; i < -c; i++) chosen.push(arr[Math.floor(Math.random() * arr.length)]);
+          chosen = shuffled.slice(0, c);
         }
         for (const m of chosen) deleteStmt.run(key, m);
-        const remaining = arr.length - chosen.length;
+        const remaining = size - chosen.length;
         if (remaining === 0) {
           deleteAllStmt.run(key);
           keys.delete(key);

@@ -3,6 +3,7 @@
  * Also prunes expired hash fields (redis_hash_field_ttl) and drops now-empty hashes.
  */
 
+import { isDatabaseBusy } from '../storage/sqlite/driver.ts';
 import type Database from '../storage/sqlite/driver.ts';
 import type { Row } from '../storage/sqlite/driver.ts';
 import { getKeyCounter } from '../storage/sqlite/keys.ts';
@@ -64,10 +65,19 @@ export function createExpirationSweeper(opts: ExpirationSweeperOptions): Expirat
     if (pairs.length > 0) sweepFieldsTxn(pairs);
   }
 
+  function tick(): void {
+    try {
+      sweep();
+    } catch (error) {
+      // Expired data is already hidden from reads, so the next tick can remove it.
+      if (!isDatabaseBusy(error)) throw error;
+    }
+  }
+
   return {
     start() {
       if (intervalId != null) return;
-      intervalId = setInterval(sweep, sweepIntervalMs);
+      intervalId = setInterval(tick, sweepIntervalMs);
     },
     stop() {
       if (intervalId != null) {

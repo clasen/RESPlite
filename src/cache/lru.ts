@@ -82,18 +82,29 @@ export function createLRU<E extends { value: unknown }>(opts: LRUOptions = {}) {
   function set(key: string, entry: E): void {
     const size = estimateSize(entry.value);
     const old = map.get(key);
-    // Remove replacements first so an update does not count as an extra entry.
-    if (old) remove(old);
-
     // A value that cannot fit must not flush unrelated hot entries.
-    if (maxEntries <= 0 || maxBytes <= 0 || size > maxBytes) return;
+    if (maxEntries <= 0 || maxBytes <= 0 || size > maxBytes) {
+      if (old) remove(old);
+      return;
+    }
 
-    while (tail && (map.size >= maxEntries || totalBytes + size > maxBytes)) {
+    let node: LRUNode<E>;
+    if (old) {
+      // Update in place: deleting and re-adding a Map key makes V8 rehash the whole table.
+      unlink(old);
+      totalBytes -= old.size;
+      old.entry = entry;
+      old.size = size;
+      node = old;
+    } else {
+      node = { key, entry, size, prev: null, next: null };
+    }
+    const maxOthers = old ? maxEntries : maxEntries - 1;
+    while (tail && (map.size > maxOthers || totalBytes + size > maxBytes)) {
       remove(tail);
     }
-    const node: LRUNode<E> = { key, entry, size, prev: null, next: null };
     pushFront(node);
-    map.set(key, node);
+    if (!old) map.set(key, node);
     totalBytes += size;
   }
 

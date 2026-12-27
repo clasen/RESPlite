@@ -5,6 +5,7 @@
 
 import { KEY_TYPES } from './schema.ts';
 import { runInTransaction } from './tx.ts';
+import { asValue } from '../../util/buffers.ts';
 import type Database from './driver.ts';
 import type { KeysStorage } from './keys.ts';
 
@@ -40,9 +41,6 @@ export function createListsStorage(db: Database, keys: KeysStorage) {
   const deleteRangeStmt = db.prepare(
     'DELETE FROM redis_list_items WHERE key = ? AND seq BETWEEN ? AND ?'
   );
-  const selectAllWithSeqStmt = db.prepare(
-    'SELECT seq, value FROM redis_list_items WHERE key = ? ORDER BY seq ASC'
-  );
   const deleteAllItemsStmt = db.prepare('DELETE FROM redis_list_items WHERE key = ?');
   const updateItemStmt = db.prepare(
     'UPDATE redis_list_items SET value = ? WHERE key = ? AND seq = ?'
@@ -52,6 +50,18 @@ export function createListsStorage(db: Database, keys: KeysStorage) {
   );
   const deleteAfterSeqStmt = db.prepare(
     'DELETE FROM redis_list_items WHERE key = ? AND seq > ?'
+  );
+
+  const findForwardStmt = db.prepare(
+    'SELECT seq FROM redis_list_items WHERE key = ? AND value = ? ORDER BY seq ASC LIMIT ?'
+  ).pluck();
+  const findBackwardStmt = db.prepare(
+    'SELECT seq FROM redis_list_items WHERE key = ? AND value = ? ORDER BY seq DESC LIMIT ?'
+  ).pluck();
+  const moveItemStmt = db.prepare('UPDATE redis_list_items SET seq = ? WHERE key = ? AND seq = ?');
+  const copyRowsStmt = db.prepare(
+    `INSERT INTO redis_list_items (key, seq, value)
+     SELECT ?, seq, value FROM redis_list_items WHERE key = ?`
   );
 
   function getMeta(key: Buffer): ListMeta | null {
@@ -180,7 +190,7 @@ export function createListsStorage(db: Database, keys: KeysStorage) {
       const len = length(meta);
       if (len === 0) return count != null && count > 0 ? [] : null;
 
-      if (count == null || count <= 0) {
+      if (count == null) {
         return runInTransaction(db, () => {
           const seq = meta!.headSeq;
           const row = selectBySeqStmt.get(key, seq);
@@ -221,7 +231,7 @@ export function createListsStorage(db: Database, keys: KeysStorage) {
       const len = length(meta);
       if (len === 0) return count != null && count > 0 ? [] : null;
 
-      if (count == null || count <= 0) {
+      if (count == null) {
         return runInTransaction(db, () => {
           const seq = meta!.tailSeq;
           const row = selectBySeqStmt.get(key, seq);
@@ -263,44 +273,37 @@ export function createListsStorage(db: Database, keys: KeysStorage) {
         const meta = getMeta(key);
         if (!meta) return 0;
 
-        const allItems = selectAllWithSeqStmt.all(key);
-        const matches = allItems.filter((item) => {
-          const v = item.value;
-          return Buffer.isBuffer(v) && Buffer.isBuffer(element)
-            ? v.equals(element)
-            : String(v) === String(element);
-        });
+        const value = asValue(element);
+        const seqs: number[] = count < 0
+          ? findBackwardStmt.all(key, value, -count).reverse()
+          : findForwardStmt.all(key, value, count === 0 ? -1 : count);
+        if (seqs.length === 0) return 0;
+        for (const seq of seqs) deleteItemStmt.run(key, seq);
 
-        if (matches.length === 0) return 0;
-
-        let toDelete;
-        if (count === 0) {
-          toDelete = matches;
-        } else if (count > 0) {
-          toDelete = matches.slice(0, count);
-        } else {
-          toDelete = matches.slice(count);
-        }
-
-        for (const item of toDelete) {
-          deleteItemStmt.run(key, item.seq);
-        }
-
-        const remaining = selectAllWithSeqStmt.all(key);
-        if (remaining.length === 0) {
+        const removed = seqs.length;
+        if (removed === length(meta)) {
           deleteMetaStmt.run(key);
           keys.delete(key);
-        } else {
-          deleteAllItemsStmt.run(key);
-          const baseSeq = meta.headSeq;
-          for (let i = 0; i < remaining.length; i++) {
-            insertItemStmt.run(key, baseSeq + i, remaining[i].value);
-          }
-          updateMetaStmt.run(baseSeq, baseSeq + remaining.length - 1, key);
-          keys.bumpVersion(key);
+          return removed;
         }
-
-        return toDelete.length;
+        // Close the gaps by moving the items on the side that has fewer of them.
+        if (seqs[removed - 1] - meta.headSeq < meta.tailSeq - seqs[0]) {
+          let gap = removed - 1;
+          for (let seq = seqs[gap] - 1; seq >= meta.headSeq; seq--) {
+            if (gap > 0 && seq === seqs[gap - 1]) gap--;
+            else moveItemStmt.run(seq + removed - gap, key, seq);
+          }
+          updateMetaStmt.run(meta.headSeq + removed, meta.tailSeq, key);
+        } else {
+          let gap = 0;
+          for (let seq = seqs[0] + 1; seq <= meta.tailSeq; seq++) {
+            if (gap < removed - 1 && seq === seqs[gap + 1]) gap++;
+            else moveItemStmt.run(seq - gap - 1, key, seq);
+          }
+          updateMetaStmt.run(meta.headSeq, meta.tailSeq - removed, key);
+        }
+        keys.bumpVersion(key);
+        return removed;
       });
     },
 
@@ -350,10 +353,7 @@ export function createListsStorage(db: Database, keys: KeysStorage) {
       const meta = getMeta(oldKey);
       if (!meta) return;
       insertMetaStmt.run(newKey, meta.headSeq, meta.tailSeq);
-      const rows = selectAllWithSeqStmt.all(oldKey);
-      for (const r of rows) {
-        insertItemStmt.run(newKey, r.seq, r.value);
-      }
+      copyRowsStmt.run(newKey, oldKey);
     },
   };
 }

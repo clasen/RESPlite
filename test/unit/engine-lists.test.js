@@ -67,6 +67,29 @@ describe('Engine lists', () => {
     assert.deepEqual(items, ['a', 'c', 'b', 'd']);
   });
 
+  it('LREM keeps order and end positions for every gap layout', () => {
+    for (let mask = 1; mask < 2 ** 7; mask++) {
+      const items = Array.from({ length: 7 }, (_, i) => (mask & (1 << i) ? 'x' : `v${i}`));
+      for (const count of [0, 1, 2, -1, -2]) {
+        const key = `lrem:${mask}:${count}`;
+        engine.rpush(key, ...items);
+
+        const matches = items.flatMap((item, i) => (item === 'x' ? [i] : []));
+        const removed = count === 0 ? matches : count > 0 ? matches.slice(0, count) : matches.slice(count);
+        const expected = items.filter((_, i) => !removed.includes(i));
+
+        assert.equal(engine.lrem(key, count, 'x'), removed.length);
+        engine.lpush(key, 'head');
+        engine.rpush(key, 'tail');
+        expected.unshift('head');
+        expected.push('tail');
+        assert.deepEqual(engine.lrange(key, 0, -1).map(String), expected);
+        assert.equal(engine.llen(key), expected.length);
+        assert.equal(engine.lindex(key, 1).toString(), expected[1]);
+      }
+    }
+  });
+
   it('LREM throws WRONGTYPE on non-list key', () => {
     engine.set('lrem:str', 'value');
     assert.throws(() => engine.lrem('lrem:str', 1, 'x'), /WRONGTYPE/);

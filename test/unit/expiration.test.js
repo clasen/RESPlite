@@ -88,6 +88,33 @@ describe('Hash field expiration sweeper', () => {
   });
 });
 
+it('skips a sweep while another connection holds the database and retries it later', async () => {
+  const dbPath = tmpDbPath();
+  const db = openDb(dbPath, { pragmaTemplate: 'minimal' });
+  db.exec('PRAGMA busy_timeout = 0');
+  const other = openDb(dbPath, { pragmaTemplate: 'minimal' });
+  let now = 100;
+  const engine = createEngine({ db, clock: () => now });
+  engine.set('gone', 'v', { px: 10 });
+  now += 11;
+  const rows = () => db.prepare('SELECT COUNT(*) AS n FROM redis_keys').get().n;
+  const sweeper = createExpirationSweeper({ db, clock: () => now, sweepIntervalMs: 1 });
+  try {
+    other.exec('BEGIN IMMEDIATE');
+    sweeper.start();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(rows(), 1);
+
+    other.exec('ROLLBACK');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(rows(), 0);
+  } finally {
+    sweeper.stop();
+    other.close();
+    db.close();
+  }
+});
+
 it('counts only live deletions and only removes an existing expiry once', () => {
   const db = openDb(':memory:');
   const engine = createEngine({ db, clock: () => 100 });

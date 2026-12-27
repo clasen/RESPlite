@@ -82,6 +82,12 @@ export function handleConnection(
     return socket.write(buffer);
   }
 
+  function endConnection(lastReply: Buffer): void {
+    writeResponse(lastReply);
+    if (pubSubOutput) pubSubOutput.end();
+    else socket.end();
+  }
+
   const context: ConnectionContext = {
     connectionId,
     clientAddress,
@@ -105,9 +111,7 @@ export function handleConnection(
 
   function writeResult(out: DispatchResult): boolean {
     if (out.quit) {
-      writeResponse(encodeSimpleString('OK'));
-      if (pubSubOutput) pubSubOutput.end();
-      else socket.end();
+      endConnection(encodeSimpleString('OK'));
       return true;
     }
     if (out.pushes) {
@@ -138,11 +142,18 @@ export function handleConnection(
   let blocked = false;
   let stopped = false;
   let inputPaused = false;
+  let blockedInputBytes = 0;
 
   function pauseInput(): void {
     if (inputPaused) return;
     inputPaused = true;
     socket.pause();
+  }
+
+  function resumeInput(): void {
+    if (!inputPaused) return;
+    inputPaused = false;
+    socket.resume();
   }
 
   function commandName(argv: Buffer[]): string | null {
@@ -193,10 +204,12 @@ export function handleConnection(
     if (stopped || socket.destroyed || next >= queue.length) {
       queue = [];
       next = 0;
-      if (inputPaused && !blocked && !stopped && !socket.destroyed) {
-        inputPaused = false;
-        socket.resume();
+      if (blocked) return;
+      if (reader.protocolError && !stopped) {
+        stopped = true;
+        endConnection(encodeError(reader.protocolError.message));
       }
+      resumeInput();
       return;
     }
     if (blocked) return;
@@ -212,11 +225,16 @@ export function handleConnection(
   }
 
   socket.on('data', (chunk) => {
+    if (stopped || reader.protocolError) return;
     reader.feed(chunk);
-    const commands = reader.parseCommands();
-    if (stopped || commands.length === 0) return;
-    for (const argv of commands) queue.push(argv);
-    if (!blocked && !turnScheduled) runTurn();
+    for (const argv of reader.parseCommands()) queue.push(argv);
+    if (blocked) {
+      blockedInputBytes += chunk.length;
+      if (blockedInputBytes >= connectionConfig.blockedInputMaxBytes) pauseInput();
+      return;
+    }
+    if (next >= queue.length && !reader.protocolError) return;
+    if (!turnScheduled) runTurn();
   });
 
   /**
@@ -282,7 +300,9 @@ export function handleConnection(
         return false;
       }
       blocked = true;
-      pauseInput();
+      blockedInputBytes = 0;
+      // Keep reading: a paused socket does not report that the client disconnected.
+      resumeInput();
       return true;
     }
     if (writeResult(out)) {

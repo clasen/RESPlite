@@ -62,11 +62,11 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
   );
   const rankReverseStmt = db.prepare(
     `SELECT COUNT(*) AS n FROM redis_zsets
-     WHERE key = ? AND (score > ? OR (score = ? AND member > ?))`
+     WHERE key = ? AND (score, member) > (?, ?)`
   );
   const rankStmt = db.prepare(
     `SELECT COUNT(*) AS n FROM redis_zsets
-     WHERE key = ? AND (score < ? OR (score = ? AND member < ?))`
+     WHERE key = ? AND (score, member) < (?, ?)`
   );
   const rangeByScoreReverseStmt = db.prepare(
     `SELECT member, score FROM redis_zsets
@@ -74,7 +74,10 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
      ORDER BY score DESC, member DESC
      LIMIT ? OFFSET ?`
   );
-  const selectAllStmt = db.prepare('SELECT member, score FROM redis_zsets WHERE key = ?');
+  const copyRowsStmt = db.prepare(
+    `INSERT INTO redis_zsets (key, member, score)
+     SELECT ?, member, score FROM redis_zsets WHERE key = ?`
+  );
   const countByScoreStmt = db.prepare(
     'SELECT COUNT(*) AS n FROM redis_zsets WHERE key = ? AND score >= ? AND score <= ?'
   );
@@ -258,7 +261,7 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
     rankReverse(key: Buffer, member: Buffer): number | null {
       const scoreRow = scoreStmt.get(key, member);
       if (scoreRow == null) return null;
-      const row = rankReverseStmt.get(key, scoreRow.score, scoreRow.score, member);
+      const row = rankReverseStmt.get(key, scoreRow.score, member);
       return row ? row.n : 0;
     },
 
@@ -270,7 +273,7 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
     rank(key: Buffer, member: Buffer): number | null {
       const scoreRow = scoreStmt.get(key, member);
       if (scoreRow == null) return null;
-      const row = rankStmt.get(key, scoreRow.score, scoreRow.score, member);
+      const row = rankStmt.get(key, scoreRow.score, member);
       return row ? row.n : 0;
     },
 
@@ -292,12 +295,9 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
 
     /** Copy all member/score rows from oldKey to newKey. Caller ensures newKey exists in redis_keys. */
     copyKey(oldKey: Buffer, newKey: Buffer): void {
-      const rows = selectAllStmt.all(oldKey);
-      for (const r of rows) {
-        upsertStmt.run(newKey, r.member, r.score);
-      }
+      const copied = Number(copyRowsStmt.run(newKey, oldKey).changes);
       const sourceMeta = keys.get(oldKey);
-      const nextCount = sourceMeta && sourceMeta.zsetCount != null ? sourceMeta.zsetCount : rows.length;
+      const nextCount = sourceMeta && sourceMeta.zsetCount != null ? sourceMeta.zsetCount : copied;
       keys.setZsetCount(newKey, nextCount, { touchUpdatedAt: false });
     },
 

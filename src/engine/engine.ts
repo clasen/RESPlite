@@ -14,7 +14,8 @@ import { clearSearchData, loadSearchCounts, resolveSearchLimits } from '../stora
 import { createBlockingManager } from '../blocking/manager.ts';
 import { runInTransaction } from '../storage/sqlite/tx.ts';
 import { matchPattern } from '../util/patterns.ts';
-import { expectString, expectHash, expectSet, expectList, expectZset, typeName } from './validate.ts';
+import { compilePubSubPattern } from '../pubsub/match.ts';
+import { assertPopCount, expectString, expectHash, expectSet, expectList, expectZset, typeName } from './validate.ts';
 import { addInteger64, parseInteger, parseInteger64, numberIfSafe } from '../util/integers.ts';
 import { asKey, asValue } from '../util/buffers.ts';
 import type Database from '../storage/sqlite/driver.ts';
@@ -58,7 +59,10 @@ export interface HscanOptions {
 }
 
 export interface ScanOptions {
+  /** Keys visited per call; filters apply afterwards, so a page can come back empty. */
   count?: number;
+  match?: Buffer;
+  type?: string;
 }
 
 export interface ZsetRangeOptions {
@@ -537,16 +541,18 @@ export function createEngine(opts: EngineOptions) {
     },
 
     del(keysToDelete: KeyInput[]) {
-      let n = 0;
-      for (const key of keysToDelete) {
-        const k = asKey(key);
-        if (getKeyMeta(k)) {
-          keys.delete(k);
-          n++;
+      return runInTransaction(db, () => {
+        let n = 0;
+        for (const key of keysToDelete) {
+          const k = asKey(key);
+          if (getKeyMeta(k)) {
+            keys.delete(k);
+            n++;
+          }
+          invalidateCachedKey(k);
         }
-        invalidateCachedKey(k);
-      }
-      return n;
+        return n;
+      });
     },
 
     exists(keysToCheck: KeyInput[]) {
@@ -955,10 +961,12 @@ export function createEngine(opts: EngineOptions) {
     },
 
     spop(key: KeyInput, count: number | null = null) {
+      assertPopCount(count);
       const k = asKey(key);
       const meta = getKeyMeta(key);
       if (!meta) return count != null && count !== 1 ? [] : null;
       expectSet(meta);
+      if (count === 0) return [];
       const popped = sets.popRandom(k, count);
       invalidateCachedKey(k);
       return popped;
@@ -1030,20 +1038,24 @@ export function createEngine(opts: EngineOptions) {
     },
 
     lpop(key: KeyInput, count: number | null = null) {
+      assertPopCount(count);
       const k = asKey(key);
       const meta = getKeyMeta(key);
       if (!meta) return count != null && count > 0 ? [] : null;
       expectList(meta);
+      if (count === 0) return [];
       const popped = lists.lpop(k, count);
       invalidateCachedKey(k);
       return popped;
     },
 
     rpop(key: KeyInput, count: number | null = null) {
+      assertPopCount(count);
       const k = asKey(key);
       const meta = getKeyMeta(key);
       if (!meta) return count != null && count > 0 ? [] : null;
       expectList(meta);
+      if (count === 0) return [];
       const popped = lists.rpop(k, count);
       invalidateCachedKey(k);
       return popped;
@@ -1376,8 +1388,13 @@ export function createEngine(opts: EngineOptions) {
     },
 
     scan(cursor: string | number, options: ScanOptions = {}) {
-      const count = options.count ?? 10;
-      return keys.scan(count, Number(cursor), clock());
+      const page = keys.scan(options.count ?? 10, Number(cursor), clock());
+      const matches = options.match && compilePubSubPattern(options.match);
+      const type = options.type?.toLowerCase();
+      const found = page.keys.filter((row) => (
+        (type === undefined || typeName(row) === type) && (!matches || matches(row.key))
+      ));
+      return { cursor: page.cursor, keys: found.map((row) => row.key) };
     },
 
     rename(key: KeyInput, newkey: KeyInput) {

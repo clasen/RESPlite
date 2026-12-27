@@ -136,7 +136,7 @@ export function createKeysStorage(db: Database) {
   ).pluck();
   // SQLite's integer rowid is an opaque numeric cursor, even if earlier rows disappear.
   const scanKeys = db.prepare(
-    `SELECT k.rowid, k.key FROM redis_keys k
+    `SELECT k.rowid, k.key, k.type FROM redis_keys k
       WHERE k.rowid > ? AND (k.expires_at IS NULL OR k.expires_at > ?)
         AND (k.type != ${KEY_TYPES.HASH} OR EXISTS (${liveHashField('k.key')}))
       ORDER BY k.rowid LIMIT ?`
@@ -268,9 +268,9 @@ export function createKeysStorage(db: Database) {
       return counter.get() - countExpired.get(now) - countFieldExpiredHashes.get(now, KEY_TYPES.HASH, now, now);
     },
 
-    scan(limit: number, cursor: number, now: number): { cursor: number; keys: Buffer[] } {
+    scan(limit: number, cursor: number, now: number): { cursor: number; keys: { key: Buffer; type: number }[] } {
       const rows = scanKeys.all(cursor, now, now, limit);
-      return { cursor: rows.length < limit ? 0 : rows.at(-1)[0], keys: rows.map(row => row[1]) };
+      return { cursor: rows.length < limit ? 0 : rows.at(-1)[0], keys: rows.map(([, key, type]) => ({ key, type })) };
     },
   };
 }

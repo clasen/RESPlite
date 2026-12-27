@@ -19,6 +19,12 @@ export function parseInteger64(raw: Buffer | string | number | bigint): bigint {
   return value;
 }
 
+/** Parse the count of a pop command. Anything but a non-negative integer is NaN, which the engine rejects. */
+export function parsePopCount(raw: Buffer): number {
+  const text = raw.toString('latin1');
+  return /^(?:0|[1-9]\d{0,18})$/.test(text) ? Number(text) : NaN;
+}
+
 export function addInteger64(value: bigint, delta: bigint): bigint {
   const result = value + delta;
   if (result < MIN_INTEGER || result > MAX_INTEGER) {

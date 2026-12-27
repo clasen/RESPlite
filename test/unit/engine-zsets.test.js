@@ -5,6 +5,17 @@ import { openDb } from '../../src/storage/sqlite/db.ts';
 import { createCache } from '../../src/cache/cache.ts';
 import { tmpDbPath } from '../helpers/tmp.js';
 
+it('ranks members by score and then by member in both directions', () => {
+  const db = openDb(':memory:');
+  const engine = createEngine({ db });
+  try {
+    engine.zadd('z', [2, 'b', 1, 'z', 2, 'a', 2, 'c', 3, 'a0']);
+    const ascending = ['z', 'a', 'b', 'c', 'a0'];
+    assert.deepEqual(ascending.map((member) => engine.zrank('z', member)), [0, 1, 2, 3, 4]);
+    assert.deepEqual(ascending.map((member) => engine.zrevrank('z', member)), [4, 3, 2, 1, 0]);
+  } finally { db.close(); }
+});
+
 describe('Engine sorted-set cache', () => {
   function cachedEngine({ now = 1_000, cacheOptions = {} } = {}) {
     const db = openDb(tmpDbPath());

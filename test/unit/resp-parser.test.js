@@ -55,6 +55,20 @@ describe('RESP parser', () => {
     assert.ok(Buffer.isBuffer(commands[0][0]));
     assert.equal(commands[0][0].toString('utf8'), 'foo');
   });
+
+  for (const [name, malformed, message] of [
+    ['bulk length', '*1\r\n$abc\r\n', /invalid bulk length/],
+    ['empty bulk length', '*1\r\n$\r\n', /invalid bulk length/],
+    ['negative bulk length', '*1\r\n$-5\r\nAB\r\n', /invalid bulk length/],
+    ['array length', '*abc\r\n', /invalid multibulk length/],
+  ]) {
+    it(`reports a malformed ${name} after the commands that precede it`, () => {
+      const r = new RESPReader();
+      r.feed(Buffer.from('*1\r\n$4\r\nPING\r\n' + malformed));
+      assert.deepEqual(r.parseCommands().map((args) => args.map(String)), [['PING']]);
+      assert.match(r.protocolError.message, message);
+    });
+  }
 });
 
 it('keeps fragmented binary arguments intact across bulk and pipeline boundaries', () => {
