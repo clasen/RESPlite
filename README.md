@@ -21,6 +21,12 @@ A local RESPLite process can have lower latency than Redis in Docker on the same
 
 If you run a large Redis instance without replicas, see [Migration from Redis](#migration-from-redis) for a walkthrough of the bulk import, dirty-key tracking, and cutover to SQLite.
 
+## What's new in 3.1.1
+
+- **Migration.** 3.1.0 could not import a key with an empty name or a hash with an empty field name. If your Redis data has either and you migrated it with 3.1.0, import it again into a new database.
+- **Embedded engine.** Empty Buffers that had already been sent through a socket are stored as empty strings. `set()` used to fail with them, and `sadd()` lost the member.
+- **`KEYS`.** A pattern with many wildcards no longer blocks the server. Matching works on bytes, as in Redis, so `?` stands for one byte and patterns match binary keys.
+
 ## What's new in 3.1.0
 
 You can reuse a 3.0 database as it is. **If you migrated binary data or hashes with field expirations from Redis using an earlier version, import them again:** the importer could corrupt binary values, skip keys with binary names, and drop field expirations, and `verify()` could miss it.
