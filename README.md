@@ -40,7 +40,7 @@ You can reuse a 3.0 database as it is. **If you migrated binary data or hashes w
 - **Queues.** An item is no longer lost when a client blocked in `BLPOP` or `BRPOP` disconnects with commands still pending.
 - **Empty strings.** `RENAME`, `LREM`, `ZMPOP`, `ZREMRANGEBYRANK`, and field expiry handle empty values, fields, and members.
 - **Commands.** `SCAN` accepts `MATCH`, `COUNT`, and `TYPE`, and rejects invalid cursors and options. `LPOP`, `RPOP`, and `SPOP` remove nothing for a count of `0` and reject negative or invalid counts. Earlier versions could remove an element in those cases.
-- **Performance.** Rewriting a cached key is faster: with 50,000 keys in the cache and pipelines of 100 commands over TCP, repeated `SET` rose from 35,000 to 178,000 operations per second and `INCR` from 22,000 to 155,000, compared with 3.0.1 on the same host. `LREM`, `ZRANK`, `RENAME`, multi-key `DEL`, and single-member `SPOP` and `SRANDMEMBER` also do less work on large collections.
+- **Performance.** Rewriting a cached key is faster: with 50,000 keys in the cache and pipelines of 100 commands over TCP, repeated `SET` rose from 32,000 to 162,000 operations per second and `INCR` from 20,000 to 144,000 in the [version benchmarks](#pipelined-writes-with-a-full-cache). `LREM`, `ZRANK`, `RENAME`, multi-key `DEL`, and single-member `SPOP` and `SRANDMEMBER` also do less work on large collections.
 
 If you pass your own client to `runBulkImport()`, `runApplyDirty()`, or `runVerify()`, its `sendCommand(args, { returnBuffers: true })` must return bulk strings as Buffers for binary data to survive. A key whose raw read fails is reported as an error.
 
@@ -52,7 +52,7 @@ If you pass your own client to `runBulkImport()`, `runApplyDirty()`, or `runVeri
 - The Redis importer saves its position after each complete `SCAN` page. Replaying a page replaces lists without duplicating their elements.
 - `SCAN` and sequential `HSCAN` calls can skip earlier pages. `KEYS` avoids a lookup per key, `SET` does less database work, and the RESP parser copies less data when a large command arrives in chunks.
 
-In the [2.1.0 vs 3.0.0 benchmarks](#version-benchmarks), a full in-memory scan of 50,000 keys in pages of 10 took 58 ms, down from 401 ms. Over TCP, `SET+GET` throughput rose 5.8% and `INCR` throughput fell 2.4%.
+In the [version benchmarks](#version-benchmarks), a full in-memory scan of 50,000 keys in pages of 10 took 58 ms, down from 404 ms in 2.1.0.
 
 ## Install
 
@@ -840,161 +840,178 @@ A batch holds the database write lock until it commits. If several processes wri
 
 ### TCP throughput
 
-We ran both versions on Node.js 22.23.2 with `--resplite-only`. Each run used a separate RESPLite process, a file-backed SQLite database, the `default` PRAGMA template, and the default application cache.
+We ran 2.1.0, 3.0.1, and 3.1.2 on the same host with Node.js 22.23.2 and `--resplite-only`. Each run used a separate RESPLite process, a file-backed SQLite database, the `default` PRAGMA template, and the default application cache.
 
-The table shows median **iterations per second** across three runs of 3,000 iterations per workload. Higher is better. One `SET+GET` iteration includes both commands. Small differences can vary between runs.
+The table shows median **iterations per second** across twelve runs of 3,000 iterations per workload, covering every order of the three versions. Higher is better. One `SET+GET` iteration includes both commands. Differences of up to about 5% are within the noise between runs.
 
-| Workload | 2.1.0 | 3.0.0 | Change |
-|---|---:|---:|---:|
-| `SET+GET` | 11,480 | 12,150 | +5.8% |
-| `GET (hot)` | 38,480 | 39,480 | +2.6% |
-| `INCR` | 20,660 | 20,160 | -2.4% |
-| `HGET (uncached)` | 28,480 | 29,120 | +2.2% |
-| `SET+DEL` | 8,880 | 8,960 | +0.9% |
-| `HINCRBY` | 21,050 | 20,380 | -3.2% |
-| `HSCAN(20/1000)` | 13,020 | 12,460 | -4.3% |
+| Workload | 2.1.0 | 3.0.1 | 3.1.2 | Change from 3.0.1 |
+|---|---:|---:|---:|---:|
+| `SET+GET` | 12,550 | 13,160 | 13,400 | +1.8% |
+| `GET (hot)` | 39,980 | 39,900 | 40,490 | +1.5% |
+| `INCR` | 21,780 | 21,690 | 21,960 | +1.2% |
+| `HGET (uncached)` | 29,260 | 29,760 | 30,450 | +2.3% |
+| `LREM` | 6,650 | 6,660 | 9,530 | +43.1% |
+| `SPOP` | 16,940 | 16,770 | 18,610 | +11.0% |
+| `SRANDMEMBER` | 20,210 | 20,120 | 28,280 | +40.6% |
+| `HSCAN(20/1000)` | 13,580 | 13,040 | 15,380 | +17.9% |
 
 <details>
 <summary>All 56 TCP workloads</summary>
 
-| Workload | 2.1.0 | 3.0.0 | Change |
-|---|---:|---:|---:|
-| `PING` | 20,900 | 20,970 | +0.3% |
-| `SET+GET` | 11,480 | 12,150 | +5.8% |
-| `GET (hot)` | 38,480 | 39,480 | +2.6% |
-| `MSET+MGET(10)` | 7,560 | 7,680 | +1.6% |
-| `INCR` | 20,660 | 20,160 | -2.4% |
-| `HSET+HGET` | 11,430 | 11,650 | +1.9% |
-| `HGET (uncached)` | 28,480 | 29,120 | +2.2% |
-| `HGET (hot)` | 33,690 | 34,300 | +1.8% |
-| `HMGET(10) (hot)` | 27,450 | 27,270 | -0.7% |
-| `HGETALL(50)` | 19,640 | 19,510 | -0.7% |
-| `HLEN(50) (uncached)` | 29,110 | 30,050 | +3.2% |
-| `HLEN(50) (hot)` | 37,370 | 37,020 | -0.9% |
-| `SMEMBERS(50) (hot)` | 24,150 | 24,920 | +3.2% |
-| `SISMEMBER(50) (hot)` | 35,550 | 35,890 | +1.0% |
-| `LRANGE(20/50) (hot)` | 28,600 | 28,750 | +0.5% |
-| `LINDEX(50) (hot)` | 35,410 | 35,800 | +1.1% |
-| `ZRANGE(20/100) (hot)` | 28,890 | 29,110 | +0.8% |
-| `ZSCORE(100) (hot)` | 35,610 | 35,750 | +0.4% |
-| `SADD+SMEMBERS` | 17,910 | 18,260 | +2.0% |
-| `LPUSH+LRANGE` | 14,720 | 14,820 | +0.7% |
-| `LREM` | 6,330 | 6,240 | -1.4% |
-| `ZADD+ZRANGE` | 16,170 | 15,970 | -1.2% |
-| `ZADD+ZREVRANGE` | 17,020 | 16,440 | -3.4% |
-| `ZRANK+ZREVRANK` | 12,240 | 12,130 | -0.9% |
-| `ZREVRANGEBYSCORE` | 18,110 | 17,700 | -2.3% |
-| `SET+DEL` | 8,880 | 8,960 | +0.9% |
-| `STRLEN` | 39,600 | 38,000 | -4.0% |
-| `HKEYS(50)` | 23,160 | 24,020 | +3.7% |
-| `HVALS(50)` | 23,740 | 23,900 | +0.7% |
-| `LSET` | 21,580 | 21,370 | -1.0% |
-| `LTRIM` | 4,470 | 4,320 | -3.4% |
-| `RENAME` | 8,610 | 7,850 | -8.8% |
-| `ZCOUNT` | 27,660 | 27,460 | -0.7% |
-| `ZCARD(100)` | 29,210 | 28,500 | -2.4% |
-| `ZINCRBY` | 20,100 | 19,280 | -4.1% |
-| `ZREMRANGEBYRANK (pure)` | 6,820 | 6,710 | -1.6% |
-| `ZREMRANGEBYSCORE (pure)` | 7,740 | 7,650 | -1.2% |
-| `ZREMRANGEBYRANK (churn)` | 2,040 | 2,030 | -0.5% |
-| `ZREMRANGEBYSCORE (churn)` | 1,870 | 1,990 | +6.4% |
-| `SPOP` | 16,180 | 15,330 | -5.3% |
-| `SRANDMEMBER` | 19,920 | 21,910 | +10.0% |
-| `HINCRBY` | 21,050 | 20,380 | -3.2% |
-| `FT.SEARCH` | 8,900 | 8,550 | -3.9% |
-| `HSETNX (insert+reset)` | 7,660 | 7,580 | -1.0% |
-| `HSETNX (no-op)` | 26,850 | 26,280 | -2.1% |
-| `HMSET(10)` | 14,220 | 14,130 | -0.6% |
-| `HINCRBYFLOAT` | 19,800 | 19,280 | -2.6% |
-| `HSTRLEN` | 28,470 | 27,820 | -2.3% |
-| `HSCAN(20/1000)` | 13,020 | 12,460 | -4.3% |
-| `HRANDFIELD(10) WITHVALUES` | 24,030 | 24,450 | +1.7% |
-| `HPEXPIRE` | 20,460 | 20,640 | +0.9% |
-| `HEXPIREAT` | 20,690 | 21,090 | +1.9% |
-| `HPEXPIREAT` | 20,820 | 20,940 | +0.6% |
-| `HPTTL` | 26,130 | 26,290 | +0.6% |
-| `HEXPIRETIME` | 26,280 | 25,610 | -2.5% |
-| `HPEXPIRETIME` | 25,890 | 25,140 | -2.9% |
+| Workload | 2.1.0 | 3.0.1 | 3.1.2 | Change from 3.0.1 |
+|---|---:|---:|---:|---:|
+| `PING` | 22,420 | 22,380 | 22,800 | +1.9% |
+| `SET+GET` | 12,550 | 13,160 | 13,400 | +1.8% |
+| `GET (hot)` | 39,980 | 39,900 | 40,490 | +1.5% |
+| `MSET+MGET(10)` | 8,250 | 8,230 | 8,370 | +1.7% |
+| `INCR` | 21,780 | 21,690 | 21,960 | +1.2% |
+| `HSET+HGET` | 12,120 | 12,080 | 12,090 | +0.1% |
+| `HGET (uncached)` | 29,260 | 29,760 | 30,450 | +2.3% |
+| `HGET (hot)` | 35,740 | 35,460 | 36,400 | +2.7% |
+| `HMGET(10) (hot)` | 28,760 | 28,370 | 28,860 | +1.7% |
+| `HGETALL(50)` | 20,700 | 20,540 | 20,840 | +1.5% |
+| `HLEN(50) (uncached)` | 29,950 | 30,140 | 30,550 | +1.4% |
+| `HLEN(50) (hot)` | 39,650 | 39,660 | 40,700 | +2.6% |
+| `SMEMBERS(50) (hot)` | 26,300 | 26,060 | 26,060 | +0.0% |
+| `SISMEMBER(50) (hot)` | 37,540 | 37,280 | 38,100 | +2.2% |
+| `LRANGE(20/50) (hot)` | 30,160 | 29,970 | 30,440 | +1.6% |
+| `LINDEX(50) (hot)` | 37,430 | 36,580 | 37,050 | +1.3% |
+| `ZRANGE(20/100) (hot)` | 30,070 | 30,040 | 30,260 | +0.7% |
+| `ZSCORE(100) (hot)` | 37,420 | 37,400 | 37,600 | +0.5% |
+| `SADD+SMEMBERS` | 18,600 | 18,760 | 18,890 | +0.7% |
+| `LPUSH+LRANGE` | 16,390 | 15,760 | 16,360 | +3.8% |
+| `LREM` | 6,650 | 6,660 | 9,530 | +43.1% |
+| `ZADD+ZRANGE` | 17,520 | 17,420 | 18,100 | +3.9% |
+| `ZADD+ZREVRANGE` | 18,410 | 18,160 | 18,440 | +1.5% |
+| `ZRANK+ZREVRANK` | 12,690 | 12,560 | 13,500 | +7.5% |
+| `ZREVRANGEBYSCORE` | 19,270 | 19,200 | 19,450 | +1.3% |
+| `SET+DEL` | 9,580 | 9,950 | 9,960 | +0.1% |
+| `STRLEN` | 39,600 | 40,300 | 40,780 | +1.2% |
+| `HKEYS(50)` | 25,610 | 25,670 | 25,660 | +0.0% |
+| `HVALS(50)` | 25,480 | 25,760 | 25,710 | -0.2% |
+| `LSET` | 22,420 | 22,600 | 21,760 | -3.7% |
+| `LTRIM` | 4,760 | 4,740 | 4,510 | -4.9% |
+| `RENAME` | 9,040 | 9,000 | 8,600 | -4.4% |
+| `ZCOUNT` | 28,320 | 28,060 | 28,480 | +1.5% |
+| `ZCARD(100)` | 30,100 | 29,520 | 29,600 | +0.3% |
+| `ZINCRBY` | 21,190 | 20,620 | 20,000 | -3.0% |
+| `ZREMRANGEBYRANK (pure)` | 7,220 | 7,370 | 7,080 | -3.9% |
+| `ZREMRANGEBYSCORE (pure)` | 8,340 | 8,280 | 7,910 | -4.5% |
+| `ZREMRANGEBYRANK (churn)` | 2,070 | 2,090 | 2,020 | -3.3% |
+| `ZREMRANGEBYSCORE (churn)` | 1,950 | 1,940 | 1,920 | -1.0% |
+| `SPOP` | 16,940 | 16,770 | 18,610 | +11.0% |
+| `SRANDMEMBER` | 20,210 | 20,120 | 28,280 | +40.6% |
+| `HINCRBY` | 21,150 | 20,780 | 20,960 | +0.9% |
+| `FT.SEARCH` | 9,150 | 9,020 | 9,180 | +1.8% |
+| `HSETNX (insert+reset)` | 8,200 | 8,140 | 8,100 | -0.5% |
+| `HSETNX (no-op)` | 28,680 | 27,860 | 28,120 | +0.9% |
+| `HMSET(10)` | 14,940 | 14,840 | 14,730 | -0.7% |
+| `HINCRBYFLOAT` | 20,900 | 20,410 | 19,840 | -2.8% |
+| `HSTRLEN` | 29,050 | 29,060 | 29,600 | +1.9% |
+| `HSCAN(20/1000)` | 13,580 | 13,040 | 15,380 | +17.9% |
+| `HRANDFIELD(10) WITHVALUES` | 26,010 | 25,560 | 25,880 | +1.3% |
+| `HPEXPIRE` | 20,680 | 20,550 | 20,460 | -0.4% |
+| `HEXPIREAT` | 21,500 | 21,220 | 21,520 | +1.4% |
+| `HPEXPIREAT` | 21,660 | 21,780 | 21,920 | +0.6% |
+| `HPTTL` | 27,660 | 28,000 | 27,760 | -0.9% |
+| `HEXPIRETIME` | 27,540 | 27,610 | 27,560 | -0.2% |
+| `HPEXPIRETIME` | 27,390 | 27,460 | 27,440 | -0.1% |
 
 </details>
 
-To repeat the TCP comparison, run both commands three times in each version's source checkout and take the median for each row.
+To repeat the TCP comparison, alternate between source checkouts of each version, run both commands twelve times in each, and take the median for each row.
 
 ```bash
 npm run benchmark -- --resplite-only --template default --iterations 3000 --resplite-port 35921
 npm run benchmark:hash -- --resplite-only --iterations 3000 --resplite-port 35921
 ```
 
+### Pipelined writes with a full cache
+
+The workloads above keep only a few keys in the cache. This test fills it with 50,000 keys, its default limit, and sends commands over one TCP connection to a file-backed database with a local script outside the repository. The table shows median **commands per second** across three runs. Higher is better.
+
+| Workload | 2.1.0 | 3.0.1 | 3.1.2 | Change from 3.0.1 |
+|---|---:|---:|---:|---:|
+| `PING`, pipelines of 100 | 873,700 | 884,300 | 901,100 | +1.9% |
+| `GET`, pipelines of 100 | 740,400 | 743,800 | 761,100 | +2.3% |
+| `SET` on one key, pipelines of 100 | 30,300 | 31,900 | 162,100 | +408.2% |
+| `INCR`, pipelines of 100 | 20,500 | 20,300 | 144,300 | +610.8% |
+| `SET` on one key, no pipeline | 10,200 | 10,500 | 24,400 | +132.4% |
+
 ### In-memory engine and RESP parser
 
-We measured the engine and parser separately with a local script outside the repository. These timings exclude sockets and disk I/O. The engine used SQLite `:memory:` with the application cache enabled. Each workload ran once to warm up, followed by seven samples for writes, five for key and hash traversals, and fifteen for parsing. The table shows **median milliseconds per workload**. Lower is better.
+We measured the engine and parser separately with a local script outside the repository. These timings exclude sockets and disk I/O. The engine used SQLite `:memory:` with the application cache enabled. Each workload ran once to warm up, followed by seven samples for `SET` and `INCR`, five for key and hash traversals, three for the large list and set, and fifteen for parsing. The table shows **median milliseconds per workload**. Lower is better.
 
-| Workload | 2.1.0 (ms) | 3.0.0 (ms) |
-|---|---:|---:|
-| 10,000 `SET` calls on one key | 48.283 | 35.200 |
-| 10,000 `INCR` calls on one key | 38.803 | 40.626 |
-| Full `SCAN`, 50,000 keys, 10 per page | 400.887 | 57.978 |
-| Full `SCAN`, 50,000 keys, 256 per page | 27.441 | 16.060 |
-| `KEYS *`, 50,000 keys | 95.212 | 17.615 |
-| Full `HSCAN`, 20,001 fields, 10 per page | 346.465 | 22.471 |
-| Parse a `SET` with a 4 MiB value in one buffer | 0.237 | 0.070 |
-| Parse the same command in 64 KiB chunks | 2.620 | 0.352 |
+| Workload | 2.1.0 (ms) | 3.0.1 (ms) | 3.1.2 (ms) |
+|---|---:|---:|---:|
+| 10,000 `SET` calls on one key | 51.719 | 36.742 | 37.270 |
+| 10,000 `INCR` calls on one key | 41.083 | 42.222 | 42.556 |
+| 10,000 `SET` calls on one key, 50,000 keys cached | 897.970 | 872.070 | 45.266 |
+| 10,000 `INCR` calls on one key, 50,000 keys cached | 854.528 | 848.388 | 50.271 |
+| Full `SCAN`, 50,000 keys, 10 per page | 403.529 | 57.849 | 64.032 |
+| Full `SCAN`, 50,000 keys, 256 per page | 28.271 | 15.658 | 18.336 |
+| `KEYS *`, 50,000 keys | 94.587 | 17.503 | 23.341 |
+| Full `HSCAN`, 20,001 fields, 10 per page | 340.726 | 23.809 | 24.232 |
+| 100 `LREM` + `RPUSH` pairs, list of 20,000 | 4,431.302 | 4,598.526 | 77.302 |
+| 1,000 `SRANDMEMBER` calls, set of 20,000 | 5,890.509 | 5,744.476 | 117.662 |
+| Parse a `SET` with a 4 MiB value in one buffer | 0.445 | 0.247 | 0.069 |
+| Parse the same command in 64 KiB chunks | 3.980 | 0.473 | 0.390 |
 
-The TCP `HSCAN(20/1000)` workload requests the first 20 fields repeatedly. The in-memory test follows the cursor through an unchanged hash. That sequential access lets 3.0.0 resume from the previous field, cutting the full traversal from 346 ms to 22 ms. Interleaving scans or modifying the database can prevent that optimization.
+The TCP `HSCAN(20/1000)` workload requests the first 20 fields repeatedly. The in-memory test follows the cursor through an unchanged hash. Since 3.0.0, that sequential access resumes from the previous field, which cut the full traversal from 341 ms to 24 ms. Interleaving scans or modifying the database can prevent that optimization.
 
 ## Benchmark (Redis vs RESPLite)
 
-**These results predate 3.0.0.** This run compared native Redis 8.4 with four RESPLite PRAGMA templates on the same host using Node.js 22 and 10,000 iterations per suite. Each template ran in its own process. The figures below show complete suite iterations per second. For the effect of upgrading, see the [version benchmarks](#version-benchmarks).
+This run compared native Redis 8.4 with four PRAGMA templates of RESPLite 3.1.2 on the same host using Node.js 22 and 10,000 iterations per suite. Each template ran in its own process. The figures below show complete suite iterations per second. For the effect of upgrading, see the [version benchmarks](#version-benchmarks).
 
 | Suite | Redis (native) | default | performance | safety | minimal |
 |---|---:|---:|---:|---:|---:|
-| PING | 14.31K/s | 25.74K/s | 25.78K/s | 26.02K/s | 25.66K/s |
-| SET+GET | 7.26K/s | 11.09K/s | 12.78K/s | 9.04K/s | 11.10K/s |
-| GET (hot) | 14.85K/s | 26.64K/s | 26.61K/s | 26.99K/s | 26.48K/s |
-| MSET+MGET(10) | 6.77K/s | 7.39K/s | 8.43K/s | 6.41K/s | 7.37K/s |
-| INCR | 15.00K/s | 14.38K/s | 18.49K/s | 11.13K/s | 14.44K/s |
-| HSET+HGET | 7.32K/s | 11.43K/s | 12.66K/s | 9.38K/s | 11.40K/s |
-| HGET (uncached) | 14.54K/s | 22.32K/s | 22.87K/s | 22.41K/s | 22.27K/s |
-| HGET (hot) | 14.78K/s | 26.13K/s | 26.17K/s | 26.28K/s | 25.95K/s |
-| HMGET(10) (hot) | 14.15K/s | 20.78K/s | 20.82K/s | 20.90K/s | 20.76K/s |
-| HGETALL(50) | 12.32K/s | 11.50K/s | 11.49K/s | 11.51K/s | 11.47K/s |
-| HLEN(50) (uncached) | 15.06K/s | 23.32K/s | 24.13K/s | 23.38K/s | 23.26K/s |
-| HLEN(50) (hot) | 14.83K/s | 26.96K/s | 27.00K/s | 27.23K/s | 26.82K/s |
-| SMEMBERS(50) (hot) | 13.25K/s | 16.13K/s | 16.13K/s | 16.19K/s | 16.09K/s |
-| SISMEMBER(50) (hot) | 14.91K/s | 26.73K/s | 26.73K/s | 27.06K/s | 26.66K/s |
-| LRANGE(20/50) (hot) | 13.85K/s | 19.83K/s | 19.83K/s | 19.90K/s | 19.76K/s |
-| LINDEX(50) (hot) | 14.72K/s | 25.67K/s | 25.68K/s | 25.98K/s | 25.56K/s |
-| ZRANGE(20/100) (hot) | 14.06K/s | 20.26K/s | 20.22K/s | 20.36K/s | 20.19K/s |
-| ZSCORE(100) (hot) | 14.39K/s | 26.49K/s | 26.48K/s | 26.69K/s | 26.33K/s |
-| SADD+SMEMBERS | 13.07K/s | 17.83K/s | 18.53K/s | 12.54K/s | 17.81K/s |
-| LPUSH+LRANGE | 13.14K/s | 10.06K/s | 12.44K/s | 9.28K/s | 11.51K/s |
-| LREM | 7.21K/s | 5.24K/s | 5.64K/s | 4.30K/s | 5.24K/s |
-| ZADD+ZRANGE | 12.99K/s | 11.53K/s | 14.19K/s | 9.93K/s | 12.89K/s |
-| ZADD+ZREVRANGE | 13.05K/s | 12.43K/s | 14.85K/s | 10.55K/s | 13.62K/s |
-| ZRANK+ZREVRANK | 7.22K/s | 10.19K/s | 10.96K/s | 10.32K/s | 10.14K/s |
-| ZREVRANGEBYSCORE | 13.79K/s | 14.73K/s | 15.27K/s | 14.78K/s | 14.65K/s |
-| SET+DEL | 7.42K/s | 6.22K/s | 6.75K/s | 4.96K/s | 6.26K/s |
-| STRLEN | 14.99K/s | 27.72K/s | 27.72K/s | 28.12K/s | 27.62K/s |
-| HKEYS(50) | 13.52K/s | 15.91K/s | 15.93K/s | 16.00K/s | 15.88K/s |
-| HVALS(50) | 13.51K/s | 15.70K/s | 15.69K/s | 15.72K/s | 15.61K/s |
-| LSET | 14.78K/s | 20.01K/s | 21.83K/s | 10.92K/s | 20.07K/s |
-| LTRIM | 4.80K/s | 3.15K/s | 3.42K/s | 2.65K/s | 3.15K/s |
-| RENAME | 7.44K/s | 6.13K/s | 6.64K/s | 4.93K/s | 6.14K/s |
-| ZCOUNT | 14.50K/s | 22.29K/s | 23.53K/s | 22.42K/s | 22.18K/s |
-| ZCARD(100) | 15.08K/s | 23.45K/s | 24.69K/s | 23.60K/s | 23.30K/s |
-| ZINCRBY | 14.33K/s | 17.10K/s | 18.58K/s | 12.23K/s | 17.15K/s |
-| ZREMRANGEBYRANK (pure) | 6.90K/s | 5.62K/s | 6.45K/s | 4.51K/s | 5.57K/s |
-| ZREMRANGEBYSCORE (pure) | 6.86K/s | 6.71K/s | 6.84K/s | 5.10K/s | 6.69K/s |
-| ZREMRANGEBYRANK (churn) | 3.13K/s | 1.53K/s | 1.63K/s | 1.40K/s | 1.53K/s |
-| ZREMRANGEBYSCORE (churn) | 3.13K/s | 1.63K/s | 1.73K/s | 1.48K/s | 1.62K/s |
-| SPOP | 13.92K/s | 15.27K/s | 16.45K/s | 11.74K/s | 15.25K/s |
-| SRANDMEMBER | 14.86K/s | 17.22K/s | 17.65K/s | 17.24K/s | 17.17K/s |
-| HINCRBY | 14.66K/s | 19.56K/s | 20.97K/s | 13.52K/s | 19.57K/s |
-| FT.SEARCH | 9.16K/s* | 7.11K/s | 8.22K/s | 7.17K/s | 7.13K/s |
+| PING | 14.68K/s | 26.22K/s | 26.16K/s | 26.23K/s | 26.23K/s |
+| SET+GET | 7.64K/s | 12.09K/s | 14.12K/s | 9.34K/s | 12.15K/s |
+| GET (hot) | 15.54K/s | 28.18K/s | 28.04K/s | 28.08K/s | 28.02K/s |
+| MSET+MGET(10) | 7.26K/s | 7.87K/s | 9.05K/s | 6.59K/s | 7.84K/s |
+| INCR | 15.34K/s | 17.50K/s | 23.64K/s | 12.74K/s | 17.49K/s |
+| HSET+HGET | 7.25K/s | 11.43K/s | 12.70K/s | 9.01K/s | 11.39K/s |
+| HGET (uncached) | 14.78K/s | 22.97K/s | 23.84K/s | 22.86K/s | 22.80K/s |
+| HGET (hot) | 15.08K/s | 26.77K/s | 26.77K/s | 26.88K/s | 26.76K/s |
+| HMGET(10) (hot) | 14.25K/s | 22.78K/s | 22.83K/s | 22.78K/s | 22.75K/s |
+| HGETALL(50) | 13.37K/s | 14.13K/s | 14.13K/s | 14.13K/s | 14.12K/s |
+| HLEN(50) (uncached) | 15.13K/s | 24.02K/s | 24.97K/s | 24.07K/s | 24.07K/s |
+| HLEN(50) (hot) | 15.20K/s | 27.48K/s | 27.60K/s | 27.59K/s | 27.53K/s |
+| SMEMBERS(50) (hot) | 14.20K/s | 18.81K/s | 18.83K/s | 18.84K/s | 18.84K/s |
+| SISMEMBER(50) (hot) | 14.94K/s | 27.03K/s | 27.07K/s | 27.07K/s | 27.12K/s |
+| LRANGE(20/50) (hot) | 14.04K/s | 22.18K/s | 22.20K/s | 22.18K/s | 22.20K/s |
+| LINDEX(50) (hot) | 14.03K/s | 26.39K/s | 26.48K/s | 26.48K/s | 26.42K/s |
+| ZRANGE(20/100) (hot) | 14.40K/s | 21.90K/s | 21.89K/s | 21.88K/s | 21.90K/s |
+| ZSCORE(100) (hot) | 14.73K/s | 25.86K/s | 25.81K/s | 25.78K/s | 25.71K/s |
+| SADD+SMEMBERS | 13.33K/s | 18.98K/s | 19.73K/s | 13.68K/s | 18.98K/s |
+| LPUSH+LRANGE | 13.57K/s | 11.93K/s | 13.11K/s | 9.26K/s | 11.91K/s |
+| LREM | 7.25K/s | 6.21K/s | 6.90K/s | 4.85K/s | 6.22K/s |
+| ZADD+ZRANGE | 13.10K/s | 13.49K/s | 14.73K/s | 10.12K/s | 13.42K/s |
+| ZADD+ZREVRANGE | 13.38K/s | 14.20K/s | 15.49K/s | 10.83K/s | 14.16K/s |
+| ZRANK+ZREVRANK | 7.35K/s | 10.57K/s | 11.28K/s | 10.57K/s | 10.53K/s |
+| ZREVRANGEBYSCORE | 14.40K/s | 15.57K/s | 16.15K/s | 15.58K/s | 15.56K/s |
+| SET+DEL | 7.42K/s | 6.42K/s | 6.93K/s | 4.99K/s | 6.39K/s |
+| STRLEN | 15.84K/s | 28.30K/s | 28.30K/s | 28.37K/s | 28.25K/s |
+| HKEYS(50) | 14.16K/s | 18.41K/s | 18.46K/s | 18.45K/s | 18.41K/s |
+| HVALS(50) | 13.81K/s | 17.72K/s | 17.75K/s | 17.76K/s | 17.73K/s |
+| LSET | 14.82K/s | 20.26K/s | 21.98K/s | 14.16K/s | 20.26K/s |
+| LTRIM | 4.90K/s | 2.97K/s | 3.20K/s | 2.52K/s | 2.96K/s |
+| RENAME | 7.64K/s | 5.58K/s | 6.05K/s | 4.32K/s | 5.58K/s |
+| ZCOUNT | 14.72K/s | 22.61K/s | 23.78K/s | 22.65K/s | 22.64K/s |
+| ZCARD(100) | 14.98K/s | 23.25K/s | 24.38K/s | 23.25K/s | 23.28K/s |
+| ZINCRBY | 14.53K/s | 16.20K/s | 17.12K/s | 12.19K/s | 16.15K/s |
+| ZREMRANGEBYRANK (pure) | 7.03K/s | 6.05K/s | 6.34K/s | 4.73K/s | 6.04K/s |
+| ZREMRANGEBYSCORE (pure) | 7.09K/s | 6.73K/s | 7.21K/s | 5.22K/s | 6.71K/s |
+| ZREMRANGEBYRANK (churn) | 3.26K/s | 1.59K/s | 1.67K/s | 1.44K/s | 1.59K/s |
+| ZREMRANGEBYSCORE (churn) | 3.22K/s | 1.78K/s | 1.87K/s | 1.60K/s | 1.78K/s |
+| SPOP | 14.72K/s | 18.06K/s | 19.62K/s | 13.11K/s | 18.09K/s |
+| SRANDMEMBER | 15.38K/s | 22.65K/s | 23.39K/s | 22.49K/s | 22.54K/s |
+| HINCRBY | 14.91K/s | 19.97K/s | 21.76K/s | 13.90K/s | 19.94K/s |
+| FT.SEARCH | — | 7.61K/s | 8.22K/s | 8.10K/s | 8.14K/s |
 
-\* The native Redis build does not include the search module, so the `FT.SEARCH` Redis figure comes from a separate run against Redis Stack 7.4 in Docker on the same host.
+The native Redis build does not include the search module, so `FT.SEARCH` has no Redis figure.
 
-In this run, the `default` template was faster than Redis in 29 of 43 suites. Redis stayed ahead on `HGETALL(50)`, `FT.SEARCH`, and write-heavy multi-command suites: `INCR`, `LPUSH+LRANGE`, `LREM`, `ZADD+ZRANGE`, `ZADD+ZREVRANGE`, `SET+DEL`, `LTRIM`, `RENAME`, and the sorted-set range removals.
+In this run, the `default` template was faster than Redis in 33 of the 42 suites with a Redis figure. Redis stayed ahead on `LPUSH+LRANGE`, `LREM`, `SET+DEL`, `LTRIM`, `RENAME`, and the four sorted-set range removals.
 
 **Memory after the same run:**
 
@@ -1002,13 +1019,13 @@ Redis `used_memory` and Node.js `heapUsed` describe different allocators and sho
 
 | Process | Reported memory | RSS | RSS delta |
 |---|---:|---:|---:|
-| Redis | `used_memory` 4.44 MB | 7.91 MB | — |
-| RESPLite `default` | `heapUsed` 12.77 MB | 136.84 MB | +44.33 MB |
-| RESPLite `performance` | `heapUsed` 12.44 MB | 148.34 MB | +48.00 MB |
-| RESPLite `safety` | `heapUsed` 21.47 MB | 137.70 MB | +40.11 MB |
-| RESPLite `minimal` | `heapUsed` 21.89 MB | 151.38 MB | +55.45 MB |
+| Redis | `used_memory` 4.25 MB | 8.23 MB | — |
+| RESPLite `default` | `heapUsed` 21.86 MB | 139.23 MB | +40.09 MB |
+| RESPLite `performance` | `heapUsed` 38.87 MB | 143.25 MB | +42.77 MB |
+| RESPLite `safety` | `heapUsed` 39.85 MB | 143.38 MB | +43.20 MB |
+| RESPLite `minimal` | `heapUsed` 27.04 MB | 135.77 MB | +34.86 MB |
 
-All four RESPLite variants finished with the application cache enabled and the same counters: 26 entries (8.46 KB), 259,999 hits, 94,012 misses, and a 73.44% hit ratio. The benchmark coordinator process finished at 32.73 MB heap used and 132.80 MB RSS; its heap delta was -0.09 MB.
+All four RESPLite variants finished with the application cache enabled and the same counters: 26 entries (8.46 KB), 259,999 hits, 94,012 misses, and a 73.44% hit ratio. The benchmark coordinator process finished at 40.71 MB heap used and 134.55 MB RSS; its heap delta was +8.10 MB.
 
 To reproduce the all-template benchmark, run `npm run benchmark`. Use `npm run benchmark -- --template default` to measure only the default template. Numbers depend on the host, process state, and whether Redis is native or in Docker; compare results from the same run rather than treating this snapshot as a universal performance guarantee.
 
