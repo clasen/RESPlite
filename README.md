@@ -21,6 +21,11 @@ A local RESPLite process can have lower latency than Redis in Docker on the same
 
 If you run a large Redis instance without replicas, see [Migration from Redis](#migration-from-redis) for a walkthrough of the bulk import, dirty-key tracking, and cutover to SQLite.
 
+## What's new in 3.1.3
+
+- **Performance.** Empty Buffers are normalized once, when they enter the engine, where 3.1.1 and 3.1.2 checked every parameter of every query. Pipelined writes are about 1.5% faster.
+- **Documentation.** The [version benchmarks](#version-benchmarks) and the [comparison with Redis](#benchmark-redis-vs-resplite) have new measurements.
+
 ## What's new in 3.1.2
 
 - **`HSCAN`.** `MATCH` works on hashes with very long field names. A 20 KB field used to fail with `Maximum call stack size exceeded`. As in `SCAN` and `KEYS`, a pattern with an unclosed `[` now matches nothing; write `\[` to match a literal bracket.
