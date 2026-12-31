@@ -4,6 +4,7 @@
 
 import { KEY_TYPES } from './schema.ts';
 import { runInTransaction } from './tx.ts';
+import { getZsetRanks } from './zset-ranks.ts';
 import type Database from './driver.ts';
 import type { KeysStorage } from './keys.ts';
 
@@ -28,6 +29,7 @@ function formatScore(score: number): string {
 }
 
 export function createZsetsStorage(db: Database, keys: KeysStorage) {
+  const ranks = getZsetRanks(db);
   const upsertStmt = db.prepare(
     `INSERT INTO redis_zsets (key, member, score) VALUES (?, ?, ?)
      ON CONFLICT(key, member) DO UPDATE SET score = excluded.score`
@@ -124,15 +126,20 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
           }
         } else {
           keys.set(key, KEY_TYPES.ZSET, { updatedAt: now, zsetCount: 0 });
+          ranks.drop(key);
         }
+        const rankWriter = ranks.writer(key);
         let newCount = 0;
         for (const { score, member } of pairs) {
           const inserted = insertIgnoreStmt.run(key, member, score).changes;
           if (inserted > 0) {
             newCount++;
           } else {
+            const previous = rankWriter && scoreStmt.get(key, member);
             updateScoreStmt.run(score, key, member);
+            rankWriter?.remove(previous.score, member);
           }
+          rankWriter?.insert(score, member);
         }
         if (newCount > 0) {
           if (meta) {
@@ -156,9 +163,12 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
       return runInTransaction(db, () => {
         const meta = keys.get(key);
         const before = meta && meta.zsetCount != null ? meta.zsetCount : null;
+        const rankWriter = ranks.writer(key);
         let n = 0;
         for (const m of members) {
+          const previous = rankWriter && scoreStmt.get(key, m);
           n += deleteStmt.run(key, m).changes as number;
+          if (previous) rankWriter!.remove(previous.score, m);
         }
         const remaining = before != null ? Math.max(0, before - n) : ((countStmt.get(key) || {}).n || 0);
         if (remaining === 0) {
@@ -272,6 +282,8 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
     rankReverse(key: Buffer, member: Buffer): number | null {
       const scoreRow = scoreStmt.get(key, member);
       if (scoreRow == null) return null;
+      const found = ranks.find(key, scoreRow.score, member, () => this.count(key));
+      if (found) return found.total - 1 - found.rank;
       const row = rankReverseStmt.get(key, scoreRow.score, member);
       return row ? row.n : 0;
     },
@@ -284,6 +296,8 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
     rank(key: Buffer, member: Buffer): number | null {
       const scoreRow = scoreStmt.get(key, member);
       if (scoreRow == null) return null;
+      const found = ranks.find(key, scoreRow.score, member, () => this.count(key));
+      if (found) return found.rank;
       const row = rankStmt.get(key, scoreRow.score, member);
       return row ? row.n : 0;
     },
@@ -307,6 +321,7 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
     /** Copy all member/score rows from oldKey to newKey. Caller ensures newKey exists in redis_keys. */
     copyKey(oldKey: Buffer, newKey: Buffer): void {
       const copied = Number(copyRowsStmt.run(newKey, oldKey).changes);
+      ranks.drop(newKey);
       const sourceMeta = keys.get(oldKey);
       const nextCount = sourceMeta && sourceMeta.zsetCount != null ? sourceMeta.zsetCount : copied;
       keys.setZsetCount(newKey, nextCount, { touchUpdatedAt: false });
@@ -329,6 +344,7 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
         }
         if (!meta) {
           keys.set(key, KEY_TYPES.ZSET, { updatedAt: now, zsetCount: 0 });
+          ranks.drop(key);
         } else {
           keys.bumpVersion(key);
           if (meta.zsetCount == null) {
@@ -341,6 +357,9 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
         const prev = cur == null ? 0 : cur.score;
         const next = prev + increment;
         upsertStmt.run(key, member, next);
+        const rankWriter = ranks.writer(key);
+        if (cur != null) rankWriter?.remove(prev, member);
+        rankWriter?.insert(next, member);
         if (cur == null) {
           if (meta) keys.incrZsetCount(key, 1, { touchUpdatedAt: false });
           else keys.setZsetCount(key, 1, { touchUpdatedAt: false });
@@ -358,9 +377,11 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
         if (s > e || s >= len) return 0;
         e = Math.min(e, len - 1);
         const rows = rowsByRank(key, s, e, len);
+        const rankWriter = ranks.writer(key);
         let n = 0;
         for (const r of rows) {
           n += deleteStmt.run(key, r.member).changes as number;
+          rankWriter?.remove(r.score, r.member);
         }
         const remaining = len - n;
         if (remaining === 0) {
@@ -377,6 +398,7 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
       return runInTransaction(db, () => {
         const len = this.count(key);
         const removed = deleteByScoreRangeStmt.run(key, min, max).changes as number;
+        if (removed > 0) ranks.drop(key);
         const remaining = len - removed;
         if (remaining === 0) {
           deleteAllStmt.run(key);
