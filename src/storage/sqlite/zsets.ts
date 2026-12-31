@@ -60,13 +60,15 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
      ORDER BY score ASC, member ASC
      LIMIT ? OFFSET ?`
   );
+  // A row-value comparison such as (score, member) > (?, ?) is evaluated again on
+  // every row it counts. Two plain index ranges need only the index bounds.
   const rankReverseStmt = db.prepare(
-    `SELECT COUNT(*) AS n FROM redis_zsets
-     WHERE key = ? AND (score, member) > (?, ?)`
+    `SELECT (SELECT COUNT(*) FROM redis_zsets WHERE key = ?1 AND score > ?2)
+          + (SELECT COUNT(*) FROM redis_zsets WHERE key = ?1 AND score = ?2 AND member > ?3) AS n`
   );
   const rankStmt = db.prepare(
-    `SELECT COUNT(*) AS n FROM redis_zsets
-     WHERE key = ? AND (score, member) < (?, ?)`
+    `SELECT (SELECT COUNT(*) FROM redis_zsets WHERE key = ?1 AND score < ?2)
+          + (SELECT COUNT(*) FROM redis_zsets WHERE key = ?1 AND score = ?2 AND member < ?3) AS n`
   );
   const rangeByScoreReverseStmt = db.prepare(
     `SELECT member, score FROM redis_zsets
@@ -84,6 +86,19 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
   const deleteByScoreRangeStmt = db.prepare(
     'DELETE FROM redis_zsets WHERE key = ? AND score >= ? AND score <= ?'
   );
+
+  /**
+   * Rows at ranks [start, stop] of a zset with len members, both within bounds.
+   * OFFSET walks every skipped row, so the walk starts from the nearer end.
+   */
+  function rowsByRank(key: Buffer, start: number, stop: number, len: number, reverse = false): any[] {
+    const limit = stop - start + 1;
+    const after = len - 1 - stop;
+    if (start <= after) {
+      return (reverse ? rangeByRankReverseStmt : rangeByRankStmt).all(key, limit, start);
+    }
+    return (reverse ? rangeByRankStmt : rangeByRankReverseStmt).all(key, limit, after).reverse();
+  }
 
   return {
     /**
@@ -201,9 +216,7 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
       let e = stop < 0 ? len + stop : stop;
       if (s > e || s >= len) return [];
       e = Math.min(e, len - 1);
-      const limit = e - s + 1;
-      const offset = s;
-      const rows = rangeByRankStmt.all(key, limit, offset);
+      const rows = rowsByRank(key, s, e, len);
       if (!options.withScores) return rows.map((r) => r.member);
       const out: (Buffer | string)[] = [];
       for (const r of rows) {
@@ -226,9 +239,7 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
       let e = stop >= 0 ? stop : len + stop;
       if (s > e || s >= len) return [];
       e = Math.min(e, len - 1);
-      const limit = e - s + 1;
-      const offset = s;
-      const rows = rangeByRankReverseStmt.all(key, limit, offset);
+      const rows = rowsByRank(key, s, e, len, true);
       if (!options.withScores) return rows.map((r) => r.member);
       const out: (Buffer | string)[] = [];
       for (const r of rows) {
@@ -346,15 +357,12 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
         let e = stop >= 0 ? stop : len + stop;
         if (s > e || s >= len) return 0;
         e = Math.min(e, len - 1);
-        const limit = e - s + 1;
-        const offset = s;
-        const rows = rangeByRankStmt.all(key, limit, offset);
+        const rows = rowsByRank(key, s, e, len);
         let n = 0;
         for (const r of rows) {
           n += deleteStmt.run(key, r.member).changes as number;
         }
-        const row = countStmt.get(key);
-        const remaining = (row && row.n) || 0;
+        const remaining = len - n;
         if (remaining === 0) {
           deleteAllStmt.run(key);
           keys.delete(key);
@@ -367,17 +375,17 @@ export function createZsetsStorage(db: Database, keys: KeysStorage) {
 
     removeRangeByScore(key: Buffer, min: number, max: number): number {
       return runInTransaction(db, () => {
-        const r = deleteByScoreRangeStmt.run(key, min, max);
-        const remaining = countStmt.get(key);
-        const n = (remaining && remaining.n) || 0;
-        if (n === 0) {
+        const len = this.count(key);
+        const removed = deleteByScoreRangeStmt.run(key, min, max).changes as number;
+        const remaining = len - removed;
+        if (remaining === 0) {
           deleteAllStmt.run(key);
           keys.delete(key);
-        } else if (r.changes > 0) {
+        } else if (removed > 0) {
           keys.bumpVersion(key);
-          keys.setZsetCount(key, n, { touchUpdatedAt: false });
+          keys.setZsetCount(key, remaining, { touchUpdatedAt: false });
         }
-        return r.changes as number;
+        return removed;
       });
     },
   };

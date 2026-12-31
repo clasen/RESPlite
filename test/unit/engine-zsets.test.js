@@ -16,6 +16,53 @@ it('ranks members by score and then by member in both directions', () => {
   } finally { db.close(); }
 });
 
+it('matches a sorted array for every rank and rank range, with tied scores', () => {
+  const db = openDb(':memory:');
+  const engine = createEngine({ db });
+  try {
+    const scores = [-Infinity, -1.5, 0, 0, 0, 2, 2, 7.25, 7.25, Infinity, Infinity];
+    const members = scores.map((_, i) => `m${String(i).padStart(2, '0')}`);
+    engine.zadd('z', scores.map((score, i) => [score, members[i]]).reverse().flat());
+    engine.zadd('neighbour', [0, 'm03', 9, 'x']);
+    const reversed = members.toReversed();
+
+    for (const [i, member] of members.entries()) {
+      assert.equal(engine.zrank('z', member), i);
+      assert.equal(engine.zrevrank('z', member), members.length - 1 - i);
+    }
+    for (let start = -13; start <= 12; start++) {
+      for (let stop = -13; stop <= 12; stop++) {
+        const from = start < 0 ? Math.max(0, members.length + start) : start;
+        const to = (stop < 0 ? members.length + stop : stop) + 1;
+        const range = (list) => (to > from ? list.slice(from, to) : []);
+        assert.deepEqual(engine.zrange('z', start, stop).map(String), range(members), `ZRANGE ${start} ${stop}`);
+        assert.deepEqual(engine.zrevrange('z', start, stop).map(String), range(reversed), `ZREVRANGE ${start} ${stop}`);
+      }
+    }
+  } finally { db.close(); }
+});
+
+it('keeps the member count exact when removing ranges, including legacy keys without one', () => {
+  const db = openDb(':memory:');
+  const engine = createEngine({ db });
+  const forgetCount = () => db.prepare('UPDATE redis_keys SET zset_count = NULL').run();
+  try {
+    engine.zadd('z', [1, 'a', 2, 'b', 3, 'c', 4, 'd', 5, 'e', 6, 'f']);
+    assert.equal(engine.zremrangebyscore('z', 100, 200), 0);
+    assert.equal(engine.zcard('z'), 6);
+    forgetCount();
+    assert.equal(engine.zremrangebyscore('z', 1, 2), 2);
+    assert.equal(engine.zcard('z'), 4);
+    forgetCount();
+    assert.equal(engine.zremrangebyrank('z', -1, -1), 1);
+    assert.equal(engine.zcard('z'), 3);
+    assert.deepEqual(engine.zrange('z', 0, -1).map(String), ['c', 'd', 'e']);
+    assert.equal(engine.zremrangebyrank('z', 1, 2), 2);
+    assert.equal(engine.zremrangebyscore('z', 3, 3), 1);
+    assert.equal(engine.type('z'), 'none');
+  } finally { db.close(); }
+});
+
 describe('Engine sorted-set cache', () => {
   function cachedEngine({ now = 1_000, cacheOptions = {} } = {}) {
     const db = openDb(tmpDbPath());
