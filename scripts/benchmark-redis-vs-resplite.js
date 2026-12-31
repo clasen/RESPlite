@@ -181,12 +181,6 @@ function formatNum(n) {
   return n.toFixed(3);
 }
 
-function formatMs(ms) {
-  if (ms >= 1000) return (ms / 1000).toFixed(2) + 's';
-  if (ms >= 1) return ms.toFixed(2) + 'ms';
-  return (ms * 1000).toFixed(0) + 'µs';
-}
-
 function formatBytes(n) {
   if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
   if (n >= 1024) return (n / 1024).toFixed(2) + ' KB';

@@ -771,12 +771,12 @@ If you prefer operating RESPLite from the terminal, or want separate long-runnin
 ### Run as a standalone server
 
 ```bash
-npm start
+bun start
 ```
 
 By default the server listens on port **6379** and stores data in `data.db` in the current directory.
 
-With Bun, run the same entry point directly: `bun src/index.js`.
+With Node, run the same entry point directly: `node src/index.ts`.
 
 ```bash
 redis-cli -p 6379
@@ -927,8 +927,8 @@ The table shows median **iterations per second** across twelve runs of 3,000 ite
 To repeat the TCP comparison, alternate between source checkouts of each version, run both commands twelve times in each, and take the median for each row.
 
 ```bash
-npm run benchmark -- --resplite-only --template default --iterations 3000 --resplite-port 35921
-npm run benchmark:hash -- --resplite-only --iterations 3000 --resplite-port 35921
+bun run benchmark --resplite-only --template default --iterations 3000 --resplite-port 35921
+bun run benchmark:hash --resplite-only --iterations 3000 --resplite-port 35921
 ```
 
 ### Pipelined writes with a full cache
@@ -1032,12 +1032,12 @@ Redis `used_memory` and Node.js `heapUsed` describe different allocators and sho
 
 All four RESPLite variants finished with the application cache enabled and the same counters: 26 entries (8.46 KB), 259,999 hits, 94,012 misses, and a 73.44% hit ratio. The benchmark coordinator process finished at 40.71 MB heap used and 134.55 MB RSS; its heap delta was +8.10 MB.
 
-To reproduce the all-template benchmark, run `npm run benchmark`. Use `npm run benchmark -- --template default` to measure only the default template. Numbers depend on the host, process state, and whether Redis is native or in Docker; compare results from the same run rather than treating this snapshot as a universal performance guarantee.
+To reproduce the all-template benchmark, run `bun run benchmark`. Use `bun run benchmark --template default` to measure only the default template. Numbers depend on the host, process state, and whether Redis is native or in Docker; compare results from the same run rather than treating this snapshot as a universal performance guarantee.
 
 To benchmark only the hash commands added after the original snapshot:
 
 ```bash
-npm run benchmark:hash
+bun run benchmark:hash
 ```
 
 This focused run compares `HSETNX` (successful insert and existing-field no-op), `HMSET`, `HINCRBYFLOAT`, `HSTRLEN`, `HSCAN`, `HRANDFIELD`, and the millisecond/absolute hash-field expiration commands against Redis. `HSETNX (insert+reset)` is a two-command workload because each successful insertion is preceded by `HDEL`; every other row is one measured command per iteration. Use `--iterations`, `--redis-port`, `--resplite-port`, or `--resplite-only` as with the main benchmark.
@@ -1045,7 +1045,7 @@ This focused run compares `HSETNX` (successful insert and existing-field no-op),
 To compare the cache behavior under the same workload:
 
 ```bash
-npm run benchmark -- --template default --compare-caches --cache-only
+bun run benchmark --template default --compare-caches --cache-only
 ```
 
 This starts three isolated RESPlite processes:
@@ -1059,7 +1059,7 @@ This starts three isolated RESPlite processes:
 The report includes hot and uncached reads for strings, hashes, sets, lists, and sorted sets, uplift relative to `cache-off`, RSS per process, and `CACHE.INFO` counters. `--cache-only` limits execution to the cache-sensitive workloads; omit it to run the complete benchmark. Add `--resplite-only` when Redis is not available:
 
 ```bash
-npm run benchmark -- --template default --compare-caches --cache-only --resplite-only
+bun run benchmark --template default --compare-caches --cache-only --resplite-only
 ```
 
 ### Pub/Sub benchmark
@@ -1067,7 +1067,7 @@ npm run benchmark -- --template default --compare-caches --cache-only --resplite
 Run the dedicated Pub/Sub comparison with:
 
 ```bash
-npm run benchmark:pubsub
+bun run benchmark:pubsub
 ```
 
 The default matrix measures direct-channel and pattern delivery with 1, 10, and 100 subscribers, plus a zero-subscriber `PUBLISH` baseline, using 64-byte and 1-KiB payloads. Connection setup, subscription acknowledgements, and a 100-publication warmup are excluded from the measured interval. The report includes publications per second, delivered messages per second, and end-to-end delivery latency at p50, p95, and p99.
@@ -1075,7 +1075,7 @@ The default matrix measures direct-channel and pattern delivery with 1, 10, and 
 Use smaller settings for a quick local run:
 
 ```bash
-npm run benchmark:pubsub -- --iterations 100 --warmup 10 --subscribers 0,1,10 --message-sizes 64
+bun run benchmark:pubsub --iterations 100 --warmup 10 --subscribers 0,1,10 --message-sizes 64
 ```
 
 Redis must be listening on port 6379 unless `--redis-port` is provided. To measure only RESPLite, use `--resplite-only`. The benchmark starts one isolated RESPLite process with an in-memory database because Pub/Sub messages and subscriptions are ephemeral; select its PRAGMA template with `--template` if needed.
@@ -1122,18 +1122,16 @@ Unsupported commands return: `ERR command not supported yet`.
 
 ## Scripts
 
-RESPLite is written in TypeScript. `npm run build` compiles `src/` to `dist/`, which is what the package publishes. Development scripts run the TypeScript sources directly.
+RESPLite is written in TypeScript and developed with [Bun](https://bun.com) 1.5 or later. Run `bun install` first. `bun run build` compiles `src/` to `dist/`, which is what the package publishes. Development scripts run the TypeScript sources directly.
 
 | Script | Description |
 |---|---|
-| `npm start` | Run the server |
-| `npm run build` | Compile TypeScript to `dist/` |
-| `npm run typecheck` | Type-check without emitting |
-| `npm test` | Run all tests |
-| `npm run test:unit` | Unit tests |
-| `npm run test:integration` | Integration tests |
-| `npm run test:contract` | Contract tests (redis client) |
-| `npm run test:stress` | Stress tests |
-| `npm run test:bun` | All tests under Bun |
-| `npm run benchmark` | Comparative benchmark Redis vs RESPLite |
-| `npm run benchmark:hash` | Hash command benchmarks |
+| `bun start` | Run the server |
+| `bun run build` | Compile TypeScript to `dist/` |
+| `bun check` | Type-check without emitting |
+| `bun lint` | Lint sources, tests, and scripts |
+| `bun run test` | Run all tests under Bun, in parallel |
+| `bun test unit` | Run one suite: `unit`, `integration`, `contract`, or `stress` |
+| `bun run test:node` | Run all tests under Node |
+| `bun run benchmark` | Comparative benchmark Redis vs RESPLite |
+| `bun run benchmark:hash` | Hash command benchmarks |

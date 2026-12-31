@@ -5,7 +5,6 @@
 
 const INDEX_NAME_RE = /^[A-Za-z][A-Za-z0-9:_-]{0,63}$/;
 const FIELD_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-const QUERY_SAFE_RE = /^[A-Za-z0-9_\s*]+$/;
 
 /** Error messages always start with "ERR ", so `if (parsed.error)` narrows to the success shape. */
 type ParseError = { error: `ERR ${string}` };

@@ -1,0 +1,11 @@
+[test]
+root = "test"
+
+[lint.rules]
+# Best-effort operations swallow their errors on purpose.
+"no-empty" = ["warn", { allowEmptyCatch = true }]
+# Command handlers share one signature, whether or not they use every argument.
+"no-unused-vars" = ["warn", { args = "none", caughtErrors = "none" }]
+"@typescript-eslint/no-unused-vars" = ["warn", { args = "none", caughtErrors = "none" }]
+# Rows are typed `any` at the driver and narrowed where each query is read.
+"@typescript-eslint/no-explicit-any" = "off"

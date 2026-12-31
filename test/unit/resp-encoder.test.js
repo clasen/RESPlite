@@ -6,7 +6,6 @@ import {
   encodeError,
   encodeInteger,
   encodeBulk,
-  encodeArray,
 } from '../../src/resp/encoder.ts';
 
 describe('RESP encoder', () => {

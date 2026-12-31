@@ -202,7 +202,8 @@ export async function createRESPlite({
     } catch (closeError) {
       throw new AggregateError(
         [error, closeError],
-        'Failed to start RESPlite and close its database'
+        'Failed to start RESPlite and close its database',
+        { cause: closeError }
       );
     }
     throw error;
@@ -289,7 +290,8 @@ export async function createRESPliteGroup(instances: Record<string, CreateRESPli
     if (rollbackFailures.length > 0) {
       throw new AggregateError(
         [error, ...rollbackFailures.map(({ reason }) => reason)],
-        `Failed to start RESPlite group and roll back: ${rollbackFailures.map(({ name }) => name).join(', ')}`
+        `Failed to start RESPlite group and roll back: ${rollbackFailures.map(({ name }) => name).join(', ')}`,
+        { cause: error }
       );
     }
     throw error;

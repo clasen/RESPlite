@@ -490,6 +490,7 @@ function buildMatchExpression(query: string, minPrefix: number): string {
   if (typeof query !== 'string') throw new Error('ERR invalid query');
   const trimmed = query.trim();
   if (trimmed === '') throw new Error('ERR invalid query');
+  // eslint-disable-next-line no-control-regex -- rejecting control characters is the point
   if (/[\x00-\x1f]/.test(query) || /["'\\]/.test(query)) throw new Error('ERR invalid query');
   if (query.includes('@') || query.includes(':')) throw new Error('ERR syntax error');
 

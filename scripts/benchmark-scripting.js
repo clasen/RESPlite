@@ -169,17 +169,14 @@ if (process.argv[2] === 'server') {
   } finally {
     const cleanup = await Promise.allSettled([
       ...targets.map(async (target) => {
-        try {
-          if (target.name === 'Redis Docker' && target.clients[0]?.isReady) {
-            await target.clients[0].del(keys);
-          }
-        } finally {
-          const disconnected = await Promise.allSettled(target.clients.map(async (client) => {
-            if (client.isOpen) await client.disconnect();
-          }));
-          const errors = disconnected.filter(result => result.status === 'rejected').map(result => result.reason);
-          if (errors.length) throw new AggregateError(errors, 'Client cleanup failed');
-        }
+        const deleted = await Promise.allSettled([
+          target.name === 'Redis Docker' && target.clients[0]?.isReady ? target.clients[0].del(keys) : null,
+        ]);
+        const disconnected = await Promise.allSettled(target.clients.map(async (client) => {
+          if (client.isOpen) await client.disconnect();
+        }));
+        const errors = [...deleted, ...disconnected].filter(result => result.status === 'rejected').map(result => result.reason);
+        if (errors.length) throw new AggregateError(errors, 'Client cleanup failed');
       }),
       ...servers.map(async ({ child, ready }) => {
         if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -195,6 +192,10 @@ if (process.argv[2] === 'server') {
       }),
     ]);
     const errors = cleanup.filter(result => result.status === 'rejected').map(result => result.reason);
-    if (errors.length) throw new AggregateError(errors, 'Benchmark cleanup failed');
+    if (errors.length) {
+      // Throwing here would replace the error that ended the benchmark.
+      console.error(new AggregateError(errors, 'Benchmark cleanup failed'));
+      process.exitCode = 1;
+    }
   }
 }

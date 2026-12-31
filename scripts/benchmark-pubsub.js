@@ -248,7 +248,7 @@ async function connect(name, port) {
     return client;
   } catch (error) {
     await closeClient(client);
-    throw new Error(`cannot connect to ${name} on port ${port}: ${error.message}`);
+    throw new Error(`cannot connect to ${name} on port ${port}: ${error.message}`, { cause: error });
   }
 }
 

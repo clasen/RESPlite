@@ -108,7 +108,7 @@ export async function runPreflight(
   redisClient: MigrationRedisClient,
   { configCommand = 'CONFIG' }: PreflightOptions = {}
 ): Promise<PreflightResult> {
-  let keyCountEstimate = 0;
+  let keyCountEstimate: number;
   try {
     keyCountEstimate = await redisClient.dbSize();
   } catch (_) {

@@ -236,7 +236,7 @@ export function createHashesStorage(db: Database, keys: KeysStorage, options: { 
   function setPairs(key: Buffer, pairs: Buffer[], options: HashWriteOptions = {}): number {
     return runInTransaction(db, () => {
       const now = options.updatedAt ?? clock();
-      let meta = Object.prototype.hasOwnProperty.call(options, 'existingMeta')
+      const meta = Object.prototype.hasOwnProperty.call(options, 'existingMeta')
         ? options.existingMeta
         : keys.get(key);
       if (meta && meta.type !== KEY_TYPES.HASH) {

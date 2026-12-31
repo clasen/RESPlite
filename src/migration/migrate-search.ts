@@ -387,7 +387,7 @@ export async function runMigrateSearch(
 
       // Batch infrastructure: accumulate HGETALL results, flush in SQLite transactions
       const pendingHashData = new Map<string, Record<string, string>>();
-      let pendingKeys: string[] = [];
+      const pendingKeys: string[] = [];
 
       const batchInsert = db.transaction((keyBatch: string[]) => {
         for (const key of keyBatch) {

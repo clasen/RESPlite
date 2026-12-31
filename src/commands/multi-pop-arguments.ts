@@ -1,5 +1,3 @@
-import type { CommandReply } from '../types.ts';
-
 interface MultiPopArguments {
   keys: Buffer[];
   direction: string;
