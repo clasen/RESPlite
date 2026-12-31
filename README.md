@@ -21,6 +21,10 @@ A local RESPLite process can have lower latency than Redis in Docker on the same
 
 If you run a large Redis instance without replicas, see [Migration from Redis](#migration-from-redis) for a walkthrough of the bulk import, dirty-key tracking, and cutover to SQLite.
 
+## What's new in 3.1.5
+
+- **Sorted-set ranks.** `ZRANK` and `ZREVRANK` no longer count every member ahead of the one you ask for. Sorted sets with 5,000 members or more keep member counts per block in memory. With 1,000,000 members, calling the engine directly on Bun, a typical `ZREVRANK` dropped from 6.5 ms to 0.02 ms. The first rank asked of each sorted set after a restart, or after another process writes to the database, reads the whole set once (39 ms in the same test). The database format does not change.
+
 ## What's new in 3.1.4
 
 - **Sorted sets.** `ZRANK` and `ZREVRANK` take about half the time on large sorted sets. `ZRANGE` and `ZREVRANGE` with negative indexes, and `ZREMRANGEBYRANK`, start from the nearer end, and removing a range no longer recounts the whole set. With 200,000 members, calling the engine directly, `ZRANGE key -10 -1` dropped from 2.6 ms to 10 µs, and a `ZREMRANGEBYSCORE` that matches nothing from 2.7 ms to 5 µs.
